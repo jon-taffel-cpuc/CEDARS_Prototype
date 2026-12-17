@@ -1,20 +1,30 @@
 'use client';
 
+import { AiProvider, useAi } from '@/components/ai/drawer';
+import { Sparkle } from '@/components/ai/sparkle';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { NAV, NAV_AI, type NavItem } from '@/components/shell/nav-items';
 import { VintageChip } from '@/components/shell/vintage-chip';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
 /**
  * The CEDARS Rebuilt frame from the prototype: teal topbar, navy header with
- * the wordmark and the Ask box, the gold "legacy" strip, and a side panel that
- * collapses to icons on desktop and slides in on mobile.
+ * the wordmark and the Ask box (it opens the AI chat drawer), the gold "legacy"
+ * strip, and a side panel that collapses to icons on desktop and slides in on mobile.
  */
 export function AppShell({ children }: { children: React.ReactNode }) {
+  return (
+    <AiProvider>
+      <Frame>{children}</Frame>
+    </AiProvider>
+  );
+}
+
+function Frame({ children }: { children: React.ReactNode }) {
   const path = usePathname();
-  const router = useRouter();
+  const ai = useAi();
   const [mini, setMini] = useState(false);
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
@@ -88,7 +98,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="flex min-w-0 flex-1 items-center gap-2 rounded-full bg-white py-0.5 pl-4 pr-1 text-[#1b1f24] focus-within:outline focus-within:outline-3 focus-within:outline-offset-2 focus-within:outline-[var(--gold)]"
               onSubmit={(e) => {
                 e.preventDefault();
-                router.push(`/chats${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''}`);
+                ai.askNew(q);
+                setQ('');
               }}
             >
               <input
@@ -98,8 +109,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
               />
-              <button type="submit" className="min-h-9 rounded-full bg-navy px-4 text-sm font-semibold text-white">
-                Ask
+              <button
+                type="submit"
+                aria-label="Ask CEDARS AI"
+                title="Ask CEDARS AI"
+                className="grid h-9 w-9 flex-none place-items-center rounded-full bg-navy text-gold transition-transform hover:scale-105"
+              >
+                <Sparkle size={20} />
               </button>
             </form>
             <div className="rounded-md text-white [&_button:hover]:bg-white/10 [&_button]:text-white">

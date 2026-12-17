@@ -1,4 +1,446 @@
 
+ç(
+#cedars_app/etl/extract_pda_files.pyπ'"""Copy the PDA study files from the @PDA_STAGE zips onto @CEDARS_PROTO_EVAL_FILES.
+
+For each zip on @PDA_STAGE: download it, extract the members that
+CEDARS_PROTO_EVAL_PDA_FILE lists as included (matched on PATH_IN_ZIP), PUT them at
+their STAGE_PATH, then delete the local copies, one zip at a time so the 7.6 GB
+download never sits on disk at once. Files already on the stage are skipped, so a
+stopped run resumes where it left off. Run etl/compile_pda.py first.
+
+    python3 etl/extract_pda_files.py [--work DIR] [--only PART_SUBSTRING]
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import sys
+import time
+import unicodedata
+import zipfile
+from collections import defaultdict
+from pathlib import Path
+
+DB = "CPUC_ED_DB.ENERGY_EFFICIENCY"
+ZIP_STAGE = f"@{DB}.PDA_STAGE"
+FILE_STAGE = f"@{DB}.CEDARS_PROTO_EVAL_FILES"
+
+
+def arg(name, default=None):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+
+def norm(p: str) -> str:
+    return unicodedata.normalize("NFC", p).replace("\\", "/").replace("''", "'")
+
+
+def member_name(info: zipfile.ZipInfo) -> str:
+    """The member's real name: zips without the UTF-8 flag decode as cp437, which garbles ‚Ñ¢ and ‚Äô."""
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        return info.filename.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        return info.filename
+
+
+def loose(p: str, size) -> tuple:
+    """Fallback key: study ID, file name (letters and digits only) and size."""
+    parts = p.split("/")
+    study = parts[1][:5] if len(parts) > 1 else ""
+    return study, re.sub(r"[^0-9A-Za-z]+", "", parts[-1]).lower(), int(size or 0)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def main():
+    import snowflake.connector
+
+    work = Path(arg("--work", str(Path.home() / "pda_work")))
+    only = arg("--only")
+    work.mkdir(parents=True, exist_ok=True)
+    con = snowflake.connector.connect(connection_name="default")
+    cur = con.cursor()
+    cur.execute(f"SELECT PATH_IN_ZIP, STAGE_PATH, SIZE_BYTES FROM {DB}.CEDARS_PROTO_EVAL_PDA_FILE WHERE STAGE_PATH IS NOT NULL")
+    listed = cur.fetchall()
+    want = {norm(p): s for p, s, _ in listed}
+    want_loose: dict[tuple, list[str]] = defaultdict(list)
+    for p, s, b in listed:
+        want_loose[loose(norm(p), b)].append(s)
+    cur.execute(f"LIST {FILE_STAGE}/pda/")
+    have = {r[0].split("/", 1)[1] for r in cur.fetchall()}  # drop the stage-name prefix
+    log(f"{len(want)} files listed, {len(have & set(want.values()))} already on the stage")
+    cur.execute(f"LIST {ZIP_STAGE}")
+    zips = sorted(r[0].split("/")[-1] for r in cur.fetchall() if r[0].endswith(".zip"))
+    done_total, missing_total = 0, []
+    for z in zips:
+        if only and only not in z:
+            continue
+        local = work / z
+        log(f"{z}: downloading")
+        cur.execute(f"GET '{ZIP_STAGE}/{z}' 'file://{work}/' PARALLEL = 8")
+        out = work / "out"
+        shutil.rmtree(out, ignore_errors=True)
+        dirs: dict[str, list[Path]] = defaultdict(list)
+        n = 0
+        with zipfile.ZipFile(local) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = norm(member_name(info))
+                sp = want.get(name)
+                if not sp:
+                    # Same study, same file name and size: take the first one not on the stage yet.
+                    sp = next((x for x in want_loose.get(loose(name, info.file_size), []) if x not in have), None)
+                if not sp or sp in have:
+                    continue
+                # One flat local folder per stage folder, so a PUT wildcard never meets a subfolder.
+                dest = out / str(Path(sp).parent).replace("/", "__") / Path(sp).name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                dirs[str(Path(sp).parent)].append(dest)
+                have.add(sp)
+                n += 1
+        log(f"{z}: extracted {n} files into {len(dirs)} folders; uploading")
+        for i, (d, _files) in enumerate(sorted(dirs.items()), 1):
+            src = str(out / d.replace("/", "__")).replace("'", "\\'")
+            cur.execute(f"PUT 'file://{src}/*' '{FILE_STAGE}/{d}/' AUTO_COMPRESS = FALSE OVERWRITE = TRUE PARALLEL = 8")
+            if i % 100 == 0:
+                log(f"{z}: {i}/{len(dirs)} folders up")
+        done_total += n
+        shutil.rmtree(out, ignore_errors=True)
+        local.unlink(missing_ok=True)
+        log(f"{z}: done ({done_total} uploaded this run)")
+    missing_total = sorted(s for s in want.values() if s not in have)
+    cur.execute(f"ALTER STAGE {DB}.CEDARS_PROTO_EVAL_FILES REFRESH")
+    log(f"finished: {done_total} uploaded this run; {len(missing_total)} listed files not on the stage")
+    for s in missing_total[:50]:
+        log("  missing", s)
+    con.close()
+
+
+if __name__ == "__main__":
+    main()
+*
+˜ÖéŸ 9a04ee4833d615e19091d72a428df050
+Œv
+cedars_app/etl/compile_pda.pyÄv"""Load the CPUC Public Document Area (PDA) index into the CEDARS_PROTO_EVAL_PDA_* tables.
+
+Reads References/PDA_Index.xlsx (Studies, Index, Comments and Files sheets), assigns
+every included file its path on @CEDARS_PROTO_EVAL_FILES and the @PDA_STAGE zip it
+sits in, and replaces the four raw tables. It also writes two tables of values
+inferred from them (CEDARS_PROTO_EVAL_PDA_POSTING_RULE, _STUDY_RULE): administrator,
+deliverable kind, comment window and program years. None of these is PDA metadata. Run the raw-table section of
+sql/08_evaluation.sql first. The files themselves are copied by
+etl/extract_pda_files.py, which reads the paths this script writes.
+
+    python3 etl/compile_pda.py            # parse, load
+    python3 etl/compile_pda.py --dry-run  # parse and print the summary only
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import warnings
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+HERE = Path(__file__).resolve().parent
+SOURCE = HERE.parent.parent / "References" / "PDA_Index.xlsx"
+ZIP_STAGE = "@CPUC_ED_DB.ENERGY_EFFICIENCY.PDA_STAGE"
+
+STUDY_COLS = {
+    "Study ID": "STUDY_ID", "Study": "STUDY", "# postings": "N_POSTINGS",
+    "# stakeholder comments": "N_COMMENTS", "First posted": "FIRST_POSTED",
+    "Last posted": "LAST_POSTED", "Work products": "WORK_PRODUCTS",
+    "Posting parties": "POSTING_PARTIES", "Contractors": "CONTRACTORS",
+    "Sector tags": "SECTOR_TAGS", "Technology tags": "TECHNOLOGY_TAGS",
+    "Research type": "RESEARCH_TYPE", "Contract / work order": "CONTRACT",
+    "Grouping basis": "GROUPING_BASIS", "Folder in zip": "FOLDER_IN_ZIP",
+}
+INDEX_COLS = {
+    "Study ID": "STUDY_ID", "Study": "STUDY", "Work product": "WORK_PRODUCT",
+    "Row type": "ROW_TYPE", "PDA ID": "PDA_ID", "Title": "TITLE",
+    "Posting party": "POSTING_PARTY", "Posting date": "POSTING_DATE",
+    "Sector tags": "SECTOR_TAGS", "Technology tags": "TECHNOLOGY_TAGS",
+    "Research type": "RESEARCH_TYPE", "Contractor": "CONTRACTOR",
+    "Portfolio cycle (PDA)": "PORTFOLIO_CYCLE", "Contract / work order": "CONTRACT",
+    "CALMAC ID": "CALMAC_ID", "Inferred fields (not from PDA metadata)": "INFERRED_FIELDS",
+    "Study grouping basis": "GROUPING_BASIS", "Files in zip": "FILES_IN_ZIP",
+    "Files listed but unavailable": "FILES_UNAVAILABLE", "Folder in zip": "FOLDER_IN_ZIP",
+    "Original PDA tags": "PDA_TAGS", "Summary": "SUMMARY", "PDA link": "PDA_LINK",
+}
+COMMENT_COLS = {
+    "Study ID": "STUDY_ID", "Study": "STUDY", "PDA ID": "PDA_ID",
+    "Posting commented on": "POSTING_TITLE", "Comment ID": "COMMENT_ID",
+    "Comment date": "COMMENT_DATE", "Commenter (party)": "COMMENTER",
+    "Commenter inferred?": "COMMENTER_INFERRED", "Subject": "SUBJECT", "Type": "COMMENT_TYPE",
+    "Section": "SECTION", "Comment text": "COMMENT_TEXT", "Attachment": "ATTACHMENT",
+    "Attachment status": "ATTACHMENT_STATUS", "Response": "RESPONSE",
+    "Response by": "RESPONSE_BY", "Response date": "RESPONSE_DATE",
+}
+FILE_COLS = {
+    "Study ID": "STUDY_ID", "PDA ID": "PDA_ID", "Posting": "POSTING", "Role": "ROLE",
+    "Original file name": "ORIGINAL_FILE_NAME", "Path in zip": "PATH_IN_ZIP",
+    "Size (bytes)": "SIZE_BYTES", "Status": "STATUS",
+}
+DATE_COLS = {"FIRST_POSTED", "LAST_POSTED", "POSTING_DATE", "COMMENT_DATE", "RESPONSE_DATE"}
+
+
+def safe_name(name: str) -> str:
+    """A stage-safe file name: letters, digits, . _ - only, extension kept."""
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("._") or "file"
+    stem, dot, ext = s.rpartition(".")
+    if not dot or len(ext) > 8:
+        stem, ext = s, ""
+    stem = stem[:100].rstrip("._-") or "file"
+    return f"{stem}.{ext}" if ext else stem
+
+
+# PDA posting party -> administrator code (lib/eval-meta.ts labels them). Unknown -> none.
+PARTY_CODE = {
+    "CPUC": "CPUC", "PG&E": "PGE", "PG&E Company": "PGE", "SCE": "SCE", "SDG&E": "SDGE",
+    "SoCalGas": "SCG", "Sempra (SDG&E/SoCalGas)": "SEMPRA", "BayREN": "BAY", "SoCalREN": "SCR",
+    "MCE": "MCE", "I-REN": "IREN", "3C-REN": "TCR", "IOU (unspecified)": "IOU",
+    "REN (unspecified)": "REN", "CalMTA": "CALMTA", "ESA / Low Income working group": "ESAWG",
+    "Multifamily Working Group": "MFWG", "Cal Advocates (PAO/ORA)": "CALADV", "NRDC": "NRDC",
+    "TURN": "TURN",
+}
+# PDA work product -> deliverable kind shown in the app.
+KIND = {
+    "Draft Workplan / Research Plan": "Workplan", "Workplan / Research Plan": "Workplan",
+    "Work Order / Scope of Work": "Scope of work", "Data / Instruments / Tools": "Data and instruments",
+    "Memo / Interim Product": "Interim memo", "Presentation / Meeting Materials": "Presentation",
+    "Draft Report": "Draft report", "Report (stage not stated)": "Report", "Final Report": "Final report",
+    "Draft Report Appendix": "Appendix", "Report Appendix": "Appendix",
+    "Response to Comments / Recommendations": "Response to comments", "Comments": "Comments filed",
+    "Other": "Other",
+}
+COMMENT_DAYS = 14
+MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+     "october", "november", "december"], 1)}
+MONTHS.update({k[:3]: v for k, v in list(MONTHS.items())})
+INVITE = re.compile(
+    r"comments?\b[^.]{0,80}\b(welcome|invited|due|accepted|open|provide|submit|through|until|by)\b"
+    r"|\b(public|stakeholder)s?\b[^.]{0,40}\b(comment|review)|comment period|review period"
+    r"|available for (public )?(comment|review)|please (provide|submit)[^.]{0,30}comment", re.I)
+NOT_INVITE = re.compile(r"responses? to (the )?comments? (provided|received|submitted)", re.I)
+MON = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+       r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?")
+DEADLINE = re.compile(
+    r"(?:comment|review|feedback)[^.]{0,120}?\b(?:by|due|until|through|thru|before|deadline|close[sd]?)\b"
+    r"[^.]{0,50}?\b(?:(?P<mon>" + MON + r")\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(?P<yr>\d{4}))?"
+    r"|(?P<m2>\d{1,2})/(?P<d2>\d{1,2})(?:/(?P<y2>\d{2,4}))?)", re.I)
+PY_RE = re.compile(r"\bPY\s?(20\d{2}|19\d{2})(?:\s?(?:-|‚Äì|to|and|&)\s?(?:PY\s?)?(\d{2,4}))?", re.I)
+
+
+def comment_close(summary, posted):
+    """(close date, the text it came from) from a summary's comment deadline, or (None, None)."""
+    if not isinstance(summary, str) or posted is None:
+        return None, None
+    for m in DEADLINE.finditer(summary):
+        try:
+            if m.group("mon"):
+                mon = MONTHS[m.group("mon").lower()[:3]]
+                day, yr = int(m.group("day")), m.group("yr")
+            else:
+                mon, day, yr = int(m.group("m2")), int(m.group("d2")), m.group("y2")
+            y = int(yr) + (2000 if yr and len(yr) == 2 else 0) if yr else posted.year
+            d = datetime(y, mon, day).date()
+            if not yr and d < posted:
+                d = datetime(y + 1, mon, day).date()
+        except ValueError:
+            continue
+        if 0 <= (d - posted).days <= 120:
+            return d, m.group(0).strip()
+    return None, None
+
+
+def program_years(*texts):
+    ys: set[int] = set()
+    for t in texts:
+        for m in PY_RE.finditer(str(t or "")):
+            a = int(m.group(1))
+            b = m.group(2)
+            b = (int(b) if len(b) == 4 else a // 100 * 100 + int(b)) if b else a
+            if 2006 <= a <= b <= a + 5:
+                ys.update(range(a, b + 1))
+    return sorted(ys)
+
+
+def rules(index: pd.DataFrame, study: pd.DataFrame):
+    """Values inferred from the PDA index, per posting and per study."""
+    post = index[index.ROW_TYPE.eq("Posting")].copy()
+    rows = []
+    for r in post.itertuples():
+        posted = r.POSTING_DATE if isinstance(r.POSTING_DATE, type(datetime.now().date())) else None
+        parties = [p.strip() for p in str(r.POSTING_PARTY or "").split(";") if p.strip()]
+        codes = [PARTY_CODE[p] for p in parties if p in PARTY_CODE]
+        draft = str(r.WORK_PRODUCT or "").startswith("Draft")
+        close, text = comment_close(r.SUMMARY, posted)
+        summ = r.SUMMARY if isinstance(r.SUMMARY, str) else ""
+        invited = bool(close) or draft or (bool(INVITE.search(summ)) and not NOT_INVITE.search(summ))
+        if invited and not close and posted:
+            close, src = posted + pd.Timedelta(days=COMMENT_DAYS).to_pytimedelta(), "DEFAULT"
+        else:
+            src = "SUMMARY" if close else None
+        rows.append({"PDA_ID": r.PDA_ID, "STUDY_ID": r.STUDY_ID, "ADMIN": codes[0] if codes else None,
+                     "KIND": KIND.get(r.WORK_PRODUCT, "Other"), "IS_DRAFT": draft,
+                     "COMMENTS_INVITED": invited, "COMMENT_CLOSE": close, "CLOSE_SOURCE": src,
+                     "CLOSE_TEXT": text})
+    pr = pd.DataFrame(rows)
+    srows = []
+    by = post.groupby("STUDY_ID")
+    for s in study.itertuples():
+        g = by.get_group(s.STUDY_ID) if s.STUDY_ID in by.groups else post.iloc[0:0]
+        rg = pr[pr.STUDY_ID.eq(s.STUDY_ID)]
+        counts = rg.ADMIN.dropna().value_counts()
+        admin = counts.index[0] if len(counts) else None
+        admins = sorted(set(rg.ADMIN.dropna()))
+        pys = program_years(s.STUDY, *g.TITLE.tolist())
+        # Details: the latest final report's summary, else the latest posting with one.
+        g2 = g[g.SUMMARY.notna()].sort_values("POSTING_DATE")
+        fin = g2[g2.WORK_PRODUCT.eq("Final Report")]
+        pick = (fin if len(fin) else g2).tail(1)
+        srows.append({"STUDY_ID": s.STUDY_ID, "ADMIN": admin, "ADMINS": json.dumps(admins),
+                      "PROGRAM_YEARS": json.dumps(pys),
+                      "DETAILS_PDA_ID": int(pick.PDA_ID.iloc[0]) if len(pick) else None,
+                      "HAS_FINAL": bool(g.WORK_PRODUCT.eq("Final Report").any())})
+    sr = pd.DataFrame(srows)
+    pr["PDA_ID"] = pr["PDA_ID"].astype("Int64")
+    sr["DETAILS_PDA_ID"] = sr["DETAILS_PDA_ID"].astype("Int64")
+    return pr, sr
+
+
+def frame(df: pd.DataFrame, cols: dict[str, str]) -> pd.DataFrame:
+    out = df[list(cols)].rename(columns=cols).copy()
+    for c in out.columns:
+        if c in DATE_COLS:
+            out[c] = pd.to_datetime(out[c], errors="coerce").dt.date
+        elif out[c].dtype == object or str(out[c].dtype).startswith("string"):
+            out[c] = out[c].astype("string").str.strip().replace({"": pd.NA, "nan": pd.NA})
+    return out
+
+
+def zip_parts(cur) -> list[tuple[str, int, int]]:
+    """(zip file, first study number, last study number) for each @PDA_STAGE zip."""
+    cur.execute(f"LIST {ZIP_STAGE}")
+    parts = []
+    for name, *_ in cur.fetchall():
+        f = name.split("/")[-1]
+        m = re.search(r"_S(\d{4})-S(\d{4})_", f)
+        if m:
+            parts.append((f, int(m.group(1)), int(m.group(2))))
+    return sorted(parts, key=lambda p: p[1])
+
+
+def compile_all(parts: list[tuple[str, int, int]]):
+    x = pd.read_excel(SOURCE, sheet_name=None, dtype=object)
+    study = frame(x["Studies"], STUDY_COLS)
+    index = frame(x["Index"], INDEX_COLS)
+    index["SOURCE_ROW"] = range(2, len(index) + 2)
+    comment = frame(x["Comments"], COMMENT_COLS)
+    comment["COMMENTER_INFERRED"] = comment["COMMENTER_INFERRED"].eq("Yes")
+    files = frame(x["Files"], FILE_COLS)
+    files["COMMENT_ID"] = pd.to_numeric(files["ROLE"].str.extract(r"comment (\d+)")[0], errors="coerce").astype("Int64")
+
+    def part_of(study_id):
+        # PDA home-page documents belong to no study; the extractor finds them by path.
+        if not re.fullmatch(r"S\d{4}", str(study_id)):
+            return None
+        n = int(str(study_id)[1:])
+        return next((f for f, a, b in parts if a <= n <= b), None)
+
+    # Stage path per included file, unique within its posting folder.
+    seen: set[str] = set()
+    paths, zips = [], []
+    for r in files.itertuples():
+        if r.STATUS != "Included" or pd.isna(r.PATH_IN_ZIP):
+            paths.append(None)
+            zips.append(None)
+            continue
+        sub = "comments/" if pd.notna(r.COMMENT_ID) else ""
+        folder = r.STUDY_ID if re.fullmatch(r"S\d{4}", str(r.STUDY_ID)) else "_home"
+        base = f"pda/{folder}/{r.PDA_ID}/{sub}"
+        name = safe_name(r.ORIGINAL_FILE_NAME if pd.notna(r.ORIGINAL_FILE_NAME) else str(r.PATH_IN_ZIP).split("/")[-1])
+        p, i = base + name, 1
+        while p in seen:
+            i += 1
+            stem, dot, ext = name.rpartition(".")
+            p = base + (f"{stem}_{i}.{ext}" if dot else f"{name}_{i}")
+        seen.add(p)
+        paths.append(p)
+        zips.append(part_of(r.STUDY_ID))
+    files["ZIP_PART"] = zips
+    files["STAGE_PATH"] = paths
+    for df, c in ((index, "PDA_ID"), (comment, "PDA_ID"), (comment, "COMMENT_ID"), (files, "PDA_ID"),
+                  (study, "N_POSTINGS"), (study, "N_COMMENTS"), (index, "FILES_IN_ZIP")):
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype("Int64")
+    files["SIZE_BYTES"] = pd.to_numeric(files["SIZE_BYTES"], errors="coerce").round().astype("Int64")
+    pr, sr = rules(index, study)
+    return {"CEDARS_PROTO_EVAL_PDA_STUDY": study, "CEDARS_PROTO_EVAL_PDA_INDEX": index,
+            "CEDARS_PROTO_EVAL_PDA_COMMENT": comment, "CEDARS_PROTO_EVAL_PDA_FILE": files,
+            "CEDARS_PROTO_EVAL_PDA_POSTING_RULE": pr, "CEDARS_PROTO_EVAL_PDA_STUDY_RULE": sr}
+
+
+def summary(t):
+    s, i, c, f, pr, sr = (t[k] for k in t)
+    print(f"studies {len(s)} | index rows {len(i)} (postings {int(i.ROW_TYPE.eq('Posting').sum())}) | "
+          f"comments {len(c)} | files {len(f)} (included {int(f.STATUS.eq('Included').sum())}, "
+          f"on a zip part {int(f.ZIP_PART.notna().sum())}, bytes {int(f.SIZE_BYTES.fillna(0).sum()):,})")
+    missing = f[f.STATUS.eq("Included") & f.ZIP_PART.isna()]
+    if len(missing):
+        print(f"{len(missing)} included files are outside any study (PDA home page); found by path")
+    print(f"rules: {int(pr.COMMENTS_INVITED.sum())} postings invite comments "
+          f"({int(pr.CLOSE_SOURCE.eq('SUMMARY').sum())} with a deadline in the summary); "
+          f"{int(sr.ADMIN.notna().sum())} studies with an administrator; "
+          f"{int((sr.PROGRAM_YEARS != '[]').sum())} with program years; kinds {pr.KIND.value_counts().to_dict()}")
+
+
+def connect():
+    import snowflake.connector
+
+    return snowflake.connector.connect(connection_name="default")
+
+
+def load(t):
+    from snowflake.connector.pandas_tools import write_pandas
+
+    now = datetime.now(timezone.utc)
+    con = connect()
+    cur = con.cursor()
+    cur.execute("USE SCHEMA CPUC_ED_DB.ENERGY_EFFICIENCY")
+    for table, df in t.items():
+        df = df.copy()
+        df["LOADED_AT"] = now
+        cur.execute(f"TRUNCATE TABLE {table}")
+        ok, _, n, _ = write_pandas(con, df, table, database="CPUC_ED_DB", schema="ENERGY_EFFICIENCY",
+                                   use_logical_type=True)
+        print(f"loaded {table}: {n} rows ({'ok' if ok else 'FAILED'})")
+    con.close()
+
+
+if __name__ == "__main__":
+    con = connect()
+    parts = zip_parts(con.cursor())
+    con.close()
+    tables = compile_all(parts)
+    summary(tables)
+    if "--dry-run" not in sys.argv:
+        load(tables)
+*
+ØˇçŸ 8107bc2f6eaf615a4e2021680560ae4c
 ·£
 !cedars_app/etl/compile_budgets.pyé£"""Compile the PAs' budget filings into CEDARS_PROTO_BUDGET_FILING.
 
@@ -526,49 +968,24 @@ if __name__ == "__main__":
     main()
 *
 ∫ÇçŸ 8757f38425625f8eff58ebf039d598ad
-‹
-cedars_app/AGENTS.mdó# Snowflake App Runtime
-
-This project deploys as an Application Service on Snowflake via `snow app deploy`.
-
-Before you run, build, deploy, change, or operate this app, invoke the **snowflake-apps** skill with the `skill` tool. It says which commands to run and in what order.
-
-## Key APPLICATION SERVICE Commands
-
-| Command                                                                      | Description                            |
-| ---------------------------------------------------------------------------- | -------------------------------------- |
-| `DESCRIBE APPLICATION SERVICE <name>`                                        | View service details and configuration |
-| `SHOW APPLICATION SERVICES`                                                  | List all deployed application services |
-| `ALTER APPLICATION SERVICE <name> SUSPEND`                                   | Pause the service                      |
-| `ALTER APPLICATION SERVICE <name> RESUME`                                    | Resume a suspended service             |
-| `ALTER APPLICATION SERVICE <name> UPGRADE`                                   | Upgrade to a new version               |
-| `CALL SYSTEM$GET_APPLICATION_SERVICE_LOGS('<database>.<schema>.<app_name>')` | Retrieve service logs                  |
-| `GRANT USAGE ON APPLICATION SERVICE <name> TO ROLE <role>`                   | Grant access to roles                  |
-
-## Key CLI Commands
-
-- `snow app deploy` ‚Äî Deploy or update the application service
-- `snow app events` ‚Äî Stream deployment events and logs
-- `snow app open` ‚Äî Open the deployed app in your browser
-- `snow app teardown --force` ‚Äî Remove the deployed service
-
-## Project Structure
-
-This Next.js project configures its build and runtime in `app.yml`. Where the _deployment_ configuration lives depends on the manifest layout: if `app.yml` has a top-level `version: 2` it holds both, and any `snowflake.yml` is ignored; otherwise `snowflake.yml` holds the deployment configuration and `app.yml` is build-only. The app runs on HTTPS and is accessible via the generated Application Service endpoint in Snowflake.
-
-Note that a `version: 2` deploy applies the manifest declaratively, so `ALTER APPLICATION SERVICE ... SET` changes are reverted on the next deploy unless they are also in `app.yml`.
-
-## Next Steps
-
-For complete reference on building, developing, deploying, and operating Snowflake Apps, invoke the **snowflake-apps** skill.
-*
-∫ÇçŸ 45134323a56b89e72af4039b8b463ead
-Ã≤
-cedars_app/README.mdÜ≤# Next.js Template for Snowflake Apps
+§Ω
+cedars_app/README.mdﬁº# Next.js Template for Snowflake Apps
 
 Minimal Next.js app deployed as a Snowflake App. Queries Snowflake using the SAR SDK (`@snowflake/sar-sdk`, built on the [Node.js driver](https://docs.snowflake.com/en/developer-guide/node-js/nodejs-driver)) and demonstrates server-side rendering, API routes, caller's rights, and secret access.
 
 > **This README is the build guide for this template.** It is the authoritative, self-contained reference for what the template provides and how to modify its code to implement an application. The `snowflake-apps` skill scaffolds this template and then follows this README. Platform concerns that are the same for every template ‚Äî generating `snowflake.yml` via `snow app setup`, `snow app deploy`, and post-deploy operations ‚Äî are driven by the skill, not this file.
+
+## Design brief
+
+The look comes from the prototype (`References/CEDARS Rebuilt prototype.html`): navy, teal and gold on white in the CA-gov style, with a dark mode. The two modules below keep to it.
+
+- **Who and when:** CPUC staff, evaluators and PA analysts checking a number, looking up a claim or filing, or preparing a data request.
+- **The one question:** what is in the data behind this page, and how do I get exactly the rows I need?
+- **Focal element:** Data Explorer's filtered table, with its "N of M rows" count; in AI Chats, the answer thread.
+- **Direction:** a calm, dense working view. Sticky table headers, tabular figures, filter pills, the AI marked by a teal sparkle. No stat-card row, no decorative charts.
+- **Signature detail:** the plain-language AI filter, which turns a sentence into removable filter pills, and the assistant's "How I got this" list of the tools it called.
+- **Next step:** every view is in the URL (table, version, filters, columns, sort, chart), so it can be shared. CSV downloads every column. Agent answers link straight to the same filtered view in Data Explorer.
+- **Trust:** each table names its source and version. Inferred values (study status, comment windows) and placeholders (zTRM) are labelled, and evaluated values are flagged as approximate. Answers say whether the model or the built-in rules produced them.
 
 ---
 
@@ -1173,7 +1590,44 @@ Each MCP request logs one `[mcp]` line, so the app's logs show what an agent cal
 
 Deployment is driven by the `snowflake-apps` skill, not this template. It generates the deployment manifest via `snow app setup` ‚Äî either a `snowflake.yml` paired with this build-only `app.yml`, or a single `app.yml` with `version: 2` that absorbs both ‚Äî configures the app's display metadata, and runs `snow app deploy`. Once deployed, the app is reachable at its `.snowflakecomputing.app` endpoint URL.
 *
-∫ÇçŸ b5d2883b28509e721071dab3399e07b6
+Ä±éŸ 924aebf398823d582cb378f6cd86232c
+‹
+cedars_app/AGENTS.mdó# Snowflake App Runtime
+
+This project deploys as an Application Service on Snowflake via `snow app deploy`.
+
+Before you run, build, deploy, change, or operate this app, invoke the **snowflake-apps** skill with the `skill` tool. It says which commands to run and in what order.
+
+## Key APPLICATION SERVICE Commands
+
+| Command                                                                      | Description                            |
+| ---------------------------------------------------------------------------- | -------------------------------------- |
+| `DESCRIBE APPLICATION SERVICE <name>`                                        | View service details and configuration |
+| `SHOW APPLICATION SERVICES`                                                  | List all deployed application services |
+| `ALTER APPLICATION SERVICE <name> SUSPEND`                                   | Pause the service                      |
+| `ALTER APPLICATION SERVICE <name> RESUME`                                    | Resume a suspended service             |
+| `ALTER APPLICATION SERVICE <name> UPGRADE`                                   | Upgrade to a new version               |
+| `CALL SYSTEM$GET_APPLICATION_SERVICE_LOGS('<database>.<schema>.<app_name>')` | Retrieve service logs                  |
+| `GRANT USAGE ON APPLICATION SERVICE <name> TO ROLE <role>`                   | Grant access to roles                  |
+
+## Key CLI Commands
+
+- `snow app deploy` ‚Äî Deploy or update the application service
+- `snow app events` ‚Äî Stream deployment events and logs
+- `snow app open` ‚Äî Open the deployed app in your browser
+- `snow app teardown --force` ‚Äî Remove the deployed service
+
+## Project Structure
+
+This Next.js project configures its build and runtime in `app.yml`. Where the _deployment_ configuration lives depends on the manifest layout: if `app.yml` has a top-level `version: 2` it holds both, and any `snowflake.yml` is ignored; otherwise `snowflake.yml` holds the deployment configuration and `app.yml` is build-only. The app runs on HTTPS and is accessible via the generated Application Service endpoint in Snowflake.
+
+Note that a `version: 2` deploy applies the manifest declaratively, so `ALTER APPLICATION SERVICE ... SET` changes are reverted on the next deploy unless they are also in `app.yml`.
+
+## Next Steps
+
+For complete reference on building, developing, deploying, and operating Snowflake Apps, invoke the **snowflake-apps** skill.
+*
+∫ÇçŸ 45134323a56b89e72af4039b8b463ead
 ¿[
 &References/CEDARS Rebuilt prototype.mdÈZPrototype on synthetic data. Not an official CPUC system. Rebuilt CEDARS ¬∑ December 2026
 
@@ -8376,8 +8830,398 @@ SCR,2535087,0.61,1.03,0.97,2.64,0.36,0.00,0.00,2496267,3462485,3555,28584,564833
 TCR,0,0.00,0.00,0.00,0.00,0.00,0.00,0.00,421338,0,0,0,0,0,0
 *
 ¨”åŸ d9f1a028415bbf49728f594383c0f93a
-ù'
- cedars_app/sql/08_evaluation.sql &-- ==========================================================================
+±n
+#cedars_app/sql/09_data_explorer.sql›m-- ==========================================================================
+-- 09 -- CEDARS prototype: Data Explorer reference tables and AI chats
+-- ==========================================================================
+-- Field dictionary and value lists, profiled from the live tables (too slow
+-- to compute on every page view: claims have 1.6M rows and the raw CEDARS
+-- shape 367 columns). Rebuilt by CEDARS_PROTO_DX_PROFILE() after a load.
+--   CEDARS_PROTO_DX_FIELD   one row per field of each profiled table: type,
+--                           description, example, filled and distinct counts,
+--                           and whether it has a value list
+--   CEDARS_PROTO_DX_VALUE   the values of each coded field, with row counts
+--
+-- AI chats (the assistant in the top bar and on AI Chats), one owner per chat:
+--   CEDARS_PROTO_AI_CHAT     one row per thread
+--   CEDARS_PROTO_AI_MESSAGE  questions and answers, with the tools each answer
+--                            called
+-- ==========================================================================
+
+USE ROLE CPUC_ED_TITLE20_RL;
+USE WAREHOUSE CPUC_ED_TITLE20_S_WH;
+USE SCHEMA CPUC_ED_DB.ENERGY_EFFICIENCY;
+
+-- ---------------------------------------------------------------- field dictionary
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_FIELD (
+  TABLE_KEY VARCHAR, TABLE_LABEL VARCHAR, SOURCE_OBJECT VARCHAR, FIELD VARCHAR, ORDINAL NUMBER,
+  DATA_TYPE VARCHAR, FIELD_TYPE VARCHAR, DESCRIPTION VARCHAR, DESCRIPTION_SOURCE VARCHAR,
+  EXAMPLE VARCHAR, N_ROWS NUMBER, N_FILLED NUMBER, N_DISTINCT NUMBER, HAS_VALUE_LIST BOOLEAN,
+  PROFILED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: Data Explorer field dictionary, profiled from the live tables by CEDARS_PROTO_DX_PROFILE';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_VALUE (
+  TABLE_KEY VARCHAR, TABLE_LABEL VARCHAR, FIELD VARCHAR, VALUE VARCHAR, N_ROWS NUMBER, PROFILED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: Data Explorer value lists (coded fields: 2 to 40 values), with row counts';
+
+-- Descriptions for the standardized fields; the raw CEDARS fields take theirs
+-- from DATA_CLEAN_CLAIMS_DATA_DICTIONARY, and anything else its own name.
+CREATE OR REPLACE TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_FIELD_NOTE (FIELD VARCHAR, DESCRIPTION VARCHAR)
+  COMMENT = 'CEDARS prototype: descriptions of the standardized Data Explorer fields'
+AS SELECT * FROM VALUES
+  ('BATCH_ID', 'Claim batch the row was loaded in'),
+  ('CLAIM_ID', 'Unique claim identifier'),
+  ('PROGRAM_YEAR', 'Program year'),
+  ('QUARTER', 'Year and quarter the claim was filed in (e.g. 2026Q1)'),
+  ('PA', 'Program administrator code'),
+  ('PROGRAM_ID', 'Program identifier'),
+  ('PROGRAM_NAME', 'Program name'),
+  ('SECTOR', 'Customer sector'),
+  ('SEGMENT', 'Portfolio segment: Resource Acquisition, Market Support, Equity, Codes and Standards'),
+  ('IS_CS', 'Codes and Standards claim'),
+  ('IS_ESA', 'Energy Savings Assistance claim'),
+  ('EXCLUDE_FROM_CE', 'Excluded from cost-effectiveness'),
+  ('RESOURCE', 'Resource or non-resource program'),
+  ('DELIVERY_TYPE', 'Delivery channel (upstream, midstream, downstream, direct install)'),
+  ('MEASURE_DESCRIPTION', 'Measure description'),
+  ('MEASURE_GROUP', 'Measure type, classified from the measure description'),
+  ('SITE_ID', 'Site identifier, for counting sites served'),
+  ('NUM_UNITS', 'Quantity installed, in normalized units'),
+  ('TSB', 'Total System Benefit'),
+  ('EXPENDITURE', 'Total expenditure claimed'),
+  ('INCENTIVES', 'Incentives paid'),
+  ('ADMIN_COST', 'Administrative cost allocated to the claim'),
+  ('CE_BENEFITS', 'Cost-effectiveness benefits (TRC numerator)'),
+  ('TRC_COST', 'Total Resource Cost test cost'),
+  ('PAC_COST', 'Program Administrator Cost test cost'),
+  ('FY_NET_KWH', 'First-year net electric savings, kWh'),
+  ('FY_NET_KW', 'First-year net peak demand savings, kW'),
+  ('FY_NET_THERM', 'First-year net gas savings, therms'),
+  ('LC_NET_KWH', 'Lifecycle net electric savings, kWh'),
+  ('LC_NET_THERM', 'Lifecycle net gas savings, therms'),
+  ('BILL_SAVINGS', 'Participant bill savings'),
+  ('BUILT_AT', 'When the row was built'),
+  ('BUDGET', 'Program budget for the year'),
+  ('BUDGET_ADMIN', 'Budget: administration'),
+  ('BUDGET_MARKETING', 'Budget: marketing and outreach'),
+  ('BUDGET_DI', 'Budget: direct implementation'),
+  ('BUDGET_INCENTIVE', 'Budget: incentives'),
+  ('SOURCE_FILE', 'File the value was read from'),
+  ('SHEET', 'Sheet the value was read from'),
+  ('SOURCE_ROW', 'Row in the sheet'),
+  ('SOURCE_SHA', 'Checksum of the source file'),
+  ('PERIOD', 'Filing period'),
+  ('VINTAGE', 'Filing vintage (which filing the value came from)'),
+  ('LEVEL', 'Level of the value: PA, segment, sector or program'),
+  ('PROGRAM_TYPE', 'Program type'),
+  ('TARGET_EXEMPT', 'Exempt from savings targets'),
+  ('METRIC', 'What the value measures (budget, TSB goal, savings)'),
+  ('VALUE', 'The filed value'),
+  ('COLUMN_LABEL', 'Column heading in the filing'),
+  ('LOADED_AT', 'When the row was loaded'),
+  ('MAIN_SECTOR', 'Sector with the most claims in the program'),
+  ('CLAIMS', 'Number of claims'),
+  ('LAST_QUARTER', 'Latest quarter claimed'),
+  ('QUARTERS', 'Quarters claimed'),
+  ('ADMIN_COSTS_OVERHEAD_AND_GA', 'Administrative costs: overhead and G&A'),
+  ('ADMIN_COSTS_OTHER', 'Administrative costs: other'),
+  ('MARKETING_OUTREACH', 'Marketing and outreach costs'),
+  ('DI_ACTIVITY', 'Direct implementation: activity'),
+  ('DI_INSTALLATION', 'Direct implementation: installation'),
+  ('DI_HARDWARE_AND_MATERIALS', 'Direct implementation: hardware and materials'),
+  ('DI_REBATE_AND_INSPECTION', 'Direct implementation: rebate and inspection'),
+  ('EMV', 'Evaluation, measurement and verification costs'),
+  ('USER_INPUT_INCENTIVE', 'User-input incentive'),
+  ('COSTS_RECOVERED_FROM_OTHER_SOURCES', 'Costs recovered from other sources'),
+  ('FILED_TSB', 'TSB as filed'),
+  ('FILED_TRC_COST', 'TRC cost as filed'),
+  ('FILED_PAC_COST', 'PAC cost as filed'),
+  ('STUDY_ID', 'Evaluation project identifier'),
+  ('NAME', 'Project name'),
+  ('ADMIN', 'Lead administrator (inferred from PDA postings)'),
+  ('STATUS_NOW', 'Status today (inferred from PDA postings when not set in the app)'),
+  ('STATUS_INFERRED', 'Status was inferred, not entered'),
+  ('DELIVERABLE_ID', 'Deliverable identifier'),
+  ('KIND', 'Deliverable kind (workplan, draft report, final report, ...)'),
+  ('COMMENT_CLOSE', 'When the public comment window closes (inferred unless entered)'),
+  ('IS_OPEN', 'Open for public comment today')
+  AS v(FIELD, DESCRIPTION);
+
+-- Profile the tables Data Explorer offers a dictionary for. Keys match the
+-- app's catalog (lib/dx-catalog.ts). One scan per table for the counts, one
+-- per coded field for the value lists.
+CREATE OR REPLACE PROCEDURE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_PROFILE()
+RETURNS OBJECT
+LANGUAGE SQL
+AS
+$$
+DECLARE
+  v_at TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP();
+  v_fields NUMBER DEFAULT 0;
+  v_values NUMBER DEFAULT 0;
+  v_key VARCHAR;
+  v_label VARCHAR;
+  v_obj VARCHAR;
+  v_aggs VARCHAR;
+  v_vals VARCHAR;
+  c_tables CURSOR FOR SELECT * FROM VALUES
+    ('claims', 'Claims', 'CEDARS_PROTO_CLAIM'),
+    ('raw_claims', 'Raw claims', 'CEDARS_PROTO_RAW_CLAIM'),
+    ('programs', 'Programs', 'CEDARS_PROTO_PROGRAM_PY'),
+    ('program_filings', 'Program filings', 'CEDARS_PROTO_BUDGET_FILING'),
+    ('program_costs', 'Program costs', 'CEDARS_PROTO_CET_PROGRAM_COST_V'),
+    ('eval_projects', 'Evaluation projects', 'CEDARS_PROTO_EVAL_STUDY_V'),
+    ('eval_deliverables', 'Deliverables', 'CEDARS_PROTO_EVAL_DELIVERABLE_V')
+    AS t(K, L, O);
+BEGIN
+  CREATE OR REPLACE TEMPORARY TABLE DX_STAT (TABLE_KEY VARCHAR, K VARCHAR, V VARIANT);
+  CREATE OR REPLACE TEMPORARY TABLE DX_VAL (TABLE_KEY VARCHAR, FIELD VARCHAR, VALUE VARCHAR, N NUMBER);
+
+  FOR t IN c_tables DO
+    v_key := t.K;
+    v_label := t.L;
+    v_obj := t.O;
+    -- COUNT, approximate distinct count and an example per scalar column, in one scan.
+    SELECT 'COUNT(*) AS "R:", ' || LISTAGG(
+             'COUNT("' || COLUMN_NAME || '") AS "N:' || COLUMN_NAME || '", '
+             || 'APPROX_COUNT_DISTINCT("' || COLUMN_NAME || '") AS "D:' || COLUMN_NAME || '", '
+             || 'LEFT(TO_VARCHAR(ANY_VALUE("' || COLUMN_NAME || '")), 80) AS "X:' || COLUMN_NAME || '"', ', ')
+             WITHIN GROUP (ORDER BY ORDINAL_POSITION)
+      INTO :v_aggs
+      FROM CPUC_ED_DB.INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = 'ENERGY_EFFICIENCY' AND TABLE_NAME = :v_obj
+       AND DATA_TYPE NOT IN ('VARIANT', 'OBJECT', 'ARRAY', 'BINARY', 'GEOGRAPHY', 'GEOMETRY', 'VECTOR');
+    EXECUTE IMMEDIATE
+      'INSERT INTO DX_STAT SELECT ''' || :v_key || ''', f.KEY, f.VALUE FROM (SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) AS O FROM (SELECT '
+      || :v_aggs || ' FROM CPUC_ED_DB.ENERGY_EFFICIENCY.' || :v_obj || ')), LATERAL FLATTEN(INPUT => O) f';
+
+    -- Coded fields: text or yes/no, 2 to 40 values, not an identifier or free text.
+    SELECT LISTAGG(
+             'SELECT ''' || :v_key || ''', ''' || c.COLUMN_NAME || ''', TO_VARCHAR("' || c.COLUMN_NAME || '"), COUNT(*) FROM CPUC_ED_DB.ENERGY_EFFICIENCY.'
+             || :v_obj || ' WHERE "' || c.COLUMN_NAME || '" IS NOT NULL GROUP BY 3', ' UNION ALL ')
+      INTO :v_vals
+      FROM CPUC_ED_DB.INFORMATION_SCHEMA.COLUMNS c
+      JOIN DX_STAT s ON s.TABLE_KEY = :v_key AND s.K = 'D:' || c.COLUMN_NAME
+     WHERE c.TABLE_SCHEMA = 'ENERGY_EFFICIENCY' AND c.TABLE_NAME = :v_obj
+       AND c.DATA_TYPE IN ('TEXT', 'BOOLEAN')
+       AND s.V::NUMBER BETWEEN 2 AND 40
+       AND NOT REGEXP_LIKE(c.COLUMN_NAME, '.*(_ID|ID|_IDS|NAME|DESCRIPTION|TITLE|BODY|SUMMARY|DETAILS|FILE|PATH|LINK|SHA|TEXT|DOTS|_AT)$');
+    IF (:v_vals IS NOT NULL) THEN
+      EXECUTE IMMEDIATE 'INSERT INTO DX_VAL ' || :v_vals;
+    END IF;
+
+    DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_FIELD WHERE TABLE_KEY = :v_key;
+    INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_FIELD
+    SELECT :v_key, :v_label, :v_obj, c.COLUMN_NAME, c.ORDINAL_POSITION, c.DATA_TYPE,
+           CASE WHEN c.DATA_TYPE IN ('NUMBER', 'FLOAT') THEN 'Number'
+                WHEN c.DATA_TYPE LIKE 'TIMESTAMP%' OR c.DATA_TYPE IN ('DATE', 'TIME') THEN 'Date'
+                WHEN c.DATA_TYPE = 'BOOLEAN' THEN 'Yes/no'
+                WHEN c.DATA_TYPE IN ('VARIANT', 'OBJECT', 'ARRAY') THEN 'Structured'
+                ELSE 'Text' END,
+           COALESCE(nt.DESCRIPTION, dd."description", INITCAP(REPLACE(c.COLUMN_NAME, '_', ' '))),
+           IFF(nt.DESCRIPTION IS NOT NULL, 'CEDARS prototype', IFF(dd."description" IS NOT NULL, 'Claims data dictionary', 'Field name')),
+           x.V::VARCHAR, r.V::NUMBER, nn.V::NUMBER, d.V::NUMBER,
+           EXISTS (SELECT 1 FROM DX_VAL v WHERE v.TABLE_KEY = :v_key AND v.FIELD = c.COLUMN_NAME),
+           :v_at
+      FROM CPUC_ED_DB.INFORMATION_SCHEMA.COLUMNS c
+      LEFT JOIN DX_STAT r ON r.TABLE_KEY = :v_key AND r.K = 'R:'
+      LEFT JOIN DX_STAT nn ON nn.TABLE_KEY = :v_key AND nn.K = 'N:' || c.COLUMN_NAME
+      LEFT JOIN DX_STAT d ON d.TABLE_KEY = :v_key AND d.K = 'D:' || c.COLUMN_NAME
+      LEFT JOIN DX_STAT x ON x.TABLE_KEY = :v_key AND x.K = 'X:' || c.COLUMN_NAME
+      LEFT JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_FIELD_NOTE nt ON nt.FIELD = c.COLUMN_NAME
+      LEFT JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_CLAIMS_DATA_DICTIONARY dd ON dd."column" = LOWER(c.COLUMN_NAME)
+     WHERE c.TABLE_SCHEMA = 'ENERGY_EFFICIENCY' AND c.TABLE_NAME = :v_obj;
+    v_fields := v_fields + SQLROWCOUNT;
+
+    DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_VALUE WHERE TABLE_KEY = :v_key;
+    INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_VALUE
+    SELECT TABLE_KEY, :v_label, FIELD, VALUE, N, :v_at FROM DX_VAL WHERE TABLE_KEY = :v_key;
+    v_values := v_values + SQLROWCOUNT;
+  END FOR;
+
+  RETURN OBJECT_CONSTRUCT('fields', :v_fields, 'values', :v_values, 'profiled_at', :v_at);
+END;
+$$;
+
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_DX_PROFILE();
+
+-- ---------------------------------------------------------------- AI chats
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_AI_CHAT (
+  CHAT_ID VARCHAR, USER_NAME VARCHAR, TITLE VARCHAR, PAGE VARCHAR,
+  CREATED_AT TIMESTAMP_TZ, UPDATED_AT TIMESTAMP_TZ, DELETED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: AI chat threads, one owner each (USER_NAME = CURRENT_USER() of the asker)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_AI_MESSAGE (
+  CHAT_ID VARCHAR, SEQ NUMBER, ROLE VARCHAR, BODY VARCHAR, LINK VARIANT, TOOLS VARIANT,
+  ANSWERED_BY VARCHAR, MODEL VARCHAR, MS NUMBER, CREATED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: AI chat messages. ROLE user or assistant; TOOLS lists the tools an answer called, with arguments; ANSWERED_BY model or rules';
+
+-- Attachments on a question (name, type, size, stage path, how it was read)
+-- and the answer's trace (each step's reasoning note, tool call, result
+-- excerpt), for "How I got this" and the PDF export.
+ALTER TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_AI_MESSAGE ADD COLUMN IF NOT EXISTS ATTACHMENTS VARIANT;
+ALTER TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_AI_MESSAGE ADD COLUMN IF NOT EXISTS TRACE VARIANT;
+
+-- Files attached in AI chats. Server-side encryption so AI_PARSE_DOCUMENT
+-- and AI_COMPLETE can read them.
+CREATE STAGE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_AI_FILES
+  DIRECTORY = (ENABLE = TRUE) ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')
+  COMMENT = 'CEDARS prototype: files attached to AI chat questions, under <chat or run id>/<file id>/';
+
+-- Messages a user sends while an answer is being worked on. The agent reads
+-- new rows for its run between steps and steers by them.
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_AI_STEER (
+  RUN_ID VARCHAR, USER_NAME VARCHAR, SEQ NUMBER, BODY VARCHAR, CREATED_AT TIMESTAMP_TZ, READ_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: steering messages sent during an AI answer (RUN_ID from the client), read by the agent between steps';
+*
+¥ÜêŸ e2e23525102cca3822ec3553a496e815
+ÛA
+$cedars_app/sql/02_claims_landing.sqlûA-- ==========================================================================
+-- 02 -- CEDARS prototype: raw claims landing, held batches, batch log
+-- ==========================================================================
+-- CEDARS_PROTO_RAW_CLAIM keeps the raw upload's shape exactly (the 365 columns
+-- of DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS, as the EE Ops CEDARS ETL reads them)
+-- plus BATCH_ID / LOADED_AT. CEDARS_PROTO_HOLD_CLAIM has the same shape and
+-- holds batches that have "not arrived yet"; CEDARS_PROTO_LOAD_BATCH (03) moves
+-- one into raw and rebuilds, CEDARS_PROTO_ROLLBACK_BATCH moves it back.
+--
+-- Seed (re-runnable: replaces the seeded batches):
+--   2024    all_pas_confirmed_claims_records_2024.zip   loaded
+--   2025    all_pas_confirmed_claims_records_2025.zip   loaded
+--   2026Q1  all_pas_confirmed_claims_records_2026.zip   loaded  (claim quarter 2026Q1)
+--   2026Q2  all_pas_confirmed_claims_records_2026.zip   held    (claim quarter 2026Q2)
+-- EE Ops tables are read only.
+-- ==========================================================================
+
+USE ROLE CPUC_ED_TITLE20_RL;
+USE WAREHOUSE CPUC_ED_TITLE20_S_WH;
+USE SCHEMA CPUC_ED_DB.ENERGY_EFFICIENCY;
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
+  LIKE CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS;
+ALTER TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM ADD COLUMN IF NOT EXISTS BATCH_ID VARCHAR;
+ALTER TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM ADD COLUMN IF NOT EXISTS LOADED_AT TIMESTAMP_LTZ;
+COMMENT ON TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM IS
+  'CEDARS prototype: raw claims as uploaded (CEDARS all-PA claims records shape) + BATCH_ID, LOADED_AT';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM
+  LIKE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM;
+COMMENT ON TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM IS
+  'CEDARS prototype: claim batches waiting to be loaded (same shape as CEDARS_PROTO_RAW_CLAIM)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH (
+  BATCH_ID        VARCHAR,
+  LABEL           VARCHAR,
+  SOURCE_FILE     VARCHAR,
+  SOURCE_PERIOD   VARCHAR,
+  CLAIM_QUARTERS  VARCHAR,
+  N_ROWS          NUMBER,
+  N_PAS           NUMBER,
+  TSB             FLOAT,
+  TOTAL_EXPENDITURE FLOAT,
+  STATUS          VARCHAR,        -- LOADED | HELD
+  SEQ             NUMBER,         -- filing order
+  LOADED_AT       TIMESTAMP_LTZ,
+  HELD_AT         TIMESTAMP_LTZ,
+  UPDATED_AT      TIMESTAMP_LTZ,
+  NOTE            VARCHAR
+) COMMENT = 'CEDARS prototype: one row per claims batch (filing period), loaded or held';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH_EVENT (
+  AT        TIMESTAMP_LTZ,
+  BATCH_ID  VARCHAR,
+  ACTION    VARCHAR,              -- SEED | LOAD | ROLLBACK | BUILD
+  N_ROWS    NUMBER,
+  ACTOR     VARCHAR,
+  DETAIL    VARIANT
+) COMMENT = 'CEDARS prototype: every batch load, rollback and build';
+
+-- ---------------------------------------------------------------- seed
+DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
+DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
+
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
+SELECT c.*, CASE WHEN c.SOURCE_YEAR = 2026 THEN c.CLAIM_YEAR_QUARTER ELSE TO_VARCHAR(c.SOURCE_YEAR) END, CURRENT_TIMESTAMP()
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS c
+ WHERE c.SOURCE_YEAR IN (2024, 2025) OR (c.SOURCE_YEAR = 2026 AND c.CLAIM_YEAR_QUARTER = '2026Q1');
+
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM
+SELECT c.*, c.CLAIM_YEAR_QUARTER, NULL
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS c
+ WHERE c.SOURCE_YEAR = 2026 AND c.CLAIM_YEAR_QUARTER = '2026Q2';
+
+DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH
+  (BATCH_ID, LABEL, SOURCE_FILE, SOURCE_PERIOD, CLAIM_QUARTERS, N_ROWS, N_PAS, TSB, TOTAL_EXPENDITURE,
+   STATUS, SEQ, LOADED_AT, HELD_AT, UPDATED_AT, NOTE)
+SELECT BATCH_ID,
+       IFF(LENGTH(BATCH_ID) = 4, 'PY' || BATCH_ID || ' claims (full year)', 'PY' || LEFT(BATCH_ID, 4) || ' ' || RIGHT(BATCH_ID, 2) || ' claims'),
+       ANY_VALUE(SOURCE_FILE), ANY_VALUE(SOURCE_PERIOD),
+       LISTAGG(DISTINCT CLAIM_YEAR_QUARTER, ',') WITHIN GROUP (ORDER BY CLAIM_YEAR_QUARTER),
+       COUNT(*), COUNT(DISTINCT PA),
+       SUM(IFF(EXCLUDE_FROM_CE_FLAG = 'True', 0, TOTAL_SYSTEM_BENEFIT)),
+       SUM(COALESCE(WEIGHTED_PROGRAM_COST, 0) + COALESCE(END_USER_REBATE, 0) + COALESCE(INCENTIVE_TO_OTHERS, 0)
+           + COALESCE(DIRECT_INSTALL_LABOR, 0) + COALESCE(DIRECT_INSTALL_MATERIALS, 0)),
+       STATUS, DECODE(BATCH_ID, '2024', 1, '2025', 2, '2026Q1', 3, '2026Q2', 4),
+       IFF(STATUS = 'LOADED', CURRENT_TIMESTAMP(), NULL), IFF(STATUS = 'HELD', CURRENT_TIMESTAMP(), NULL),
+       CURRENT_TIMESTAMP(),
+       IFF(STATUS = 'HELD', 'Real CEDARS rows held back to try loading the next batch', NULL)
+  FROM (
+    SELECT r.*, 'LOADED' AS STATUS
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM r WHERE r.BATCH_ID IN ('2024', '2025', '2026Q1')
+    UNION ALL
+    SELECT h.*, 'HELD'
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM h WHERE h.BATCH_ID = '2026Q2'
+  )
+ GROUP BY BATCH_ID, STATUS;
+
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH_EVENT (AT, BATCH_ID, ACTION, N_ROWS, ACTOR, DETAIL)
+SELECT CURRENT_TIMESTAMP(), BATCH_ID, 'SEED', N_ROWS, CURRENT_USER(), OBJECT_CONSTRUCT('status', STATUS, 'source_file', SOURCE_FILE)
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
+
+-- ------------------------------------------------------ historical seed
+-- PY2016-PY2023 claims, one loaded batch per year (re-runnable). Budgets are
+-- not loaded for these years; the app shows "none loaded". SEQ runs 2016 = -7
+-- .. 2023 = 0 so they sort before the 2024-2027 cycle batches.
+DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
+ WHERE BATCH_ID IN ('2016', '2017', '2018', '2019', '2020', '2021', '2022', '2023');
+
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
+SELECT c.*, TO_VARCHAR(c.SOURCE_YEAR), CURRENT_TIMESTAMP()
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS c
+ WHERE c.SOURCE_YEAR BETWEEN 2016 AND 2023;
+
+DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH
+ WHERE BATCH_ID IN ('2016', '2017', '2018', '2019', '2020', '2021', '2022', '2023');
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH
+  (BATCH_ID, LABEL, SOURCE_FILE, SOURCE_PERIOD, CLAIM_QUARTERS, N_ROWS, N_PAS, TSB, TOTAL_EXPENDITURE,
+   STATUS, SEQ, LOADED_AT, HELD_AT, UPDATED_AT, NOTE)
+SELECT BATCH_ID, 'PY' || BATCH_ID || ' claims (full year)',
+       ANY_VALUE(SOURCE_FILE), ANY_VALUE(SOURCE_PERIOD),
+       LISTAGG(DISTINCT CLAIM_YEAR_QUARTER, ',') WITHIN GROUP (ORDER BY CLAIM_YEAR_QUARTER),
+       COUNT(*), COUNT(DISTINCT PA),
+       SUM(IFF(EXCLUDE_FROM_CE_FLAG = 'True', 0, TOTAL_SYSTEM_BENEFIT)),
+       SUM(COALESCE(WEIGHTED_PROGRAM_COST, 0) + COALESCE(END_USER_REBATE, 0) + COALESCE(INCENTIVE_TO_OTHERS, 0)
+           + COALESCE(DIRECT_INSTALL_LABOR, 0) + COALESCE(DIRECT_INSTALL_MATERIALS, 0)),
+       'LOADED', TO_NUMBER(BATCH_ID) - 2023, CURRENT_TIMESTAMP(), NULL, CURRENT_TIMESTAMP(),
+       'Historical claims; budgets none loaded'
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
+ WHERE BATCH_ID IN ('2016', '2017', '2018', '2019', '2020', '2021', '2022', '2023')
+ GROUP BY BATCH_ID;
+
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH_EVENT (AT, BATCH_ID, ACTION, N_ROWS, ACTOR, DETAIL)
+SELECT CURRENT_TIMESTAMP(), BATCH_ID, 'SEED', N_ROWS, CURRENT_USER(), OBJECT_CONSTRUCT('status', STATUS, 'source_file', SOURCE_FILE)
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH
+ WHERE BATCH_ID IN ('2016', '2017', '2018', '2019', '2020', '2021', '2022', '2023');
+
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BUILD();
+
+SELECT BATCH_ID, STATUS, N_ROWS, N_PAS, CLAIM_QUARTERS, ROUND(TSB / 1e6, 1) AS TSB_M
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH ORDER BY SEQ;
+*
+◊ÇêŸ 5d7a5e3b2b7ca78a23f10d0a7e2c8f14
+ëø
+ cedars_app/sql/08_evaluation.sqløæ-- ==========================================================================
 -- 08 -- CEDARS prototype: Evaluation
 -- ==========================================================================
 -- Evaluation studies from the CPUC Public Document Area (PDA), the files they
@@ -8453,8 +9297,310 @@ CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_FI
   ORIGINAL_FILE_NAME VARCHAR, PATH_IN_ZIP VARCHAR, SIZE_BYTES NUMBER, STATUS VARCHAR,
   ZIP_PART VARCHAR, STAGE_PATH VARCHAR, LOADED_AT TIMESTAMP_TZ
 ) COMMENT = 'CEDARS prototype: PDA index, Files sheet (every file, its zip path and its @CEDARS_PROTO_EVAL_FILES path when included)';
-,
-Ú¸çŸ""314af7ebf6e9f1707dadcf7c9d09372d"
+
+-- Inferred by etl/compile_pda.py from the index (not PDA metadata):
+-- administrator from the posting party, deliverable kind from the work product,
+-- and the comment window from the summary's deadline (else posted + 14 days
+-- when the posting is a draft or invites comments).
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_POSTING_RULE (
+  PDA_ID NUMBER, STUDY_ID VARCHAR, ADMIN VARCHAR, KIND VARCHAR, IS_DRAFT BOOLEAN,
+  COMMENTS_INVITED BOOLEAN, COMMENT_CLOSE DATE, CLOSE_SOURCE VARCHAR, CLOSE_TEXT VARCHAR,
+  LOADED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: values inferred per PDA posting (administrator, kind, comment window). Not PDA metadata';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_STUDY_RULE (
+  STUDY_ID VARCHAR, ADMIN VARCHAR, ADMINS VARCHAR, PROGRAM_YEARS VARCHAR, DETAILS_PDA_ID NUMBER,
+  HAS_FINAL BOOLEAN, LOADED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: values inferred per PDA study (main administrator, program years from titles). Not PDA metadata';
+
+-- ---------------------------------------------------------------- app tables
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_STUDY (
+  STUDY_ID VARCHAR NOT NULL PRIMARY KEY, NAME VARCHAR, ADMIN VARCHAR, ADMINS ARRAY,
+  LEAD VARCHAR, FIRM VARCHAR, CONTRACT VARCHAR, SEGMENTS ARRAY, SECTORS ARRAY,
+  TECH_TAGS ARRAY, RESEARCH_TYPES ARRAY, PROGRAM_YEARS ARRAY, MEASURE_IDS ARRAY,
+  BUDGET NUMBER(14, 2), START_DATE DATE, END_DATE DATE,
+  STATUS VARCHAR,          -- set in the app; NULL = inferred (CEDARS_PROTO_EVAL_STUDY_V)
+  DETAILS VARCHAR, PORTFOLIO_CYCLES VARCHAR, CALMAC_IDS VARCHAR, GROUPING_BASIS VARCHAR,
+  SOURCE VARCHAR,          -- PDA | APP
+  CREATED_AT TIMESTAMP_TZ, CREATED_BY VARCHAR, UPDATED_AT TIMESTAMP_TZ, UPDATED_BY VARCHAR
+) COMMENT = 'CEDARS prototype: evaluation studies (PDA S#### seeded, EE-YYYY-NNN made in the app)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE (
+  DELIVERABLE_ID VARCHAR NOT NULL PRIMARY KEY, STUDY_ID VARCHAR, PDA_ID NUMBER, KIND VARCHAR,
+  TITLE VARCHAR, WORK_PRODUCT VARCHAR,
+  STATUS VARCHAR,          -- Pending | Draft | Draft Comment Closed | Final
+  POSTED_AT DATE, DRAFT_AT DATE, FINAL_AT DATE, DUE_DATE DATE,
+  COMMENT_CLOSE DATE, CLOSE_SOURCE VARCHAR, CLOSE_TEXT VARCHAR,
+  POSTING_PARTY VARCHAR, SUMMARY VARCHAR, PDA_LINK VARCHAR, CALMAC_ID VARCHAR,
+  SOURCE VARCHAR, CREATED_AT TIMESTAMP_TZ, CREATED_BY VARCHAR, UPDATED_AT TIMESTAMP_TZ, UPDATED_BY VARCHAR
+) COMMENT = 'CEDARS prototype: evaluation deliverables (one per PDA posting, or planned / posted in the app)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_COMMENT (
+  COMMENT_ID VARCHAR NOT NULL PRIMARY KEY, STUDY_ID VARCHAR, DELIVERABLE_ID VARCHAR,
+  PDA_COMMENT_ID NUMBER, AUTHOR VARCHAR, AUTHOR_INFERRED BOOLEAN, ORG VARCHAR, ROLE VARCHAR,
+  ON_BEHALF VARCHAR, SECTION VARCHAR, SUBJECT VARCHAR, COMMENT_TYPE VARCHAR, BODY VARCHAR,
+  ATTACHMENT_NAME VARCHAR, ATTACHMENT_PATH VARCHAR,
+  RESPONSE VARCHAR, RESPONSE_BY VARCHAR, RESPONSE_DATE DATE,
+  SUBMITTED_AT TIMESTAMP_TZ, EDITED_AT TIMESTAMP_TZ, DELETED_AT TIMESTAMP_TZ,
+  CREATED_BY VARCHAR, SOURCE VARCHAR
+) COMMENT = 'CEDARS prototype: stakeholder comments on evaluation deliverables (PDA, and posted in the app). DELETED_AT set = removed';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_FILE (
+  FILE_ID VARCHAR NOT NULL PRIMARY KEY, STUDY_ID VARCHAR, DELIVERABLE_ID VARCHAR, COMMENT_ID VARCHAR,
+  ROLE VARCHAR, FILE_NAME VARCHAR, STAGE_PATH VARCHAR, SIZE_BYTES NUMBER,
+  AVAILABLE BOOLEAN, NOTE VARCHAR, SOURCE VARCHAR,
+  UPLOADED_AT TIMESTAMP_TZ, UPLOADED_BY VARCHAR, REMOVED_AT TIMESTAMP_TZ
+) COMMENT = 'CEDARS prototype: evaluation files; STAGE_PATH is on @CEDARS_PROTO_EVAL_FILES (NULL when PDA could not serve it)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_EVENT (
+  EVENT_ID VARCHAR, AT TIMESTAMP_TZ, BY_USER VARCHAR, ENTITY VARCHAR, ENTITY_ID VARCHAR,
+  STUDY_ID VARCHAR, ACTION VARCHAR, DETAIL VARIANT
+) COMMENT = 'CEDARS prototype: every evaluation change made in the app (studies, deliverables, comments, files, results)';
+
+-- ---------------------------------------------------------------- ex post results
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_RESULT_SET (
+  SET_ID VARCHAR NOT NULL PRIMARY KEY, SEQ NUMBER, PUBLISHED_AT TIMESTAMP_TZ, PUBLISHED_BY VARCHAR,
+  NOTE VARCHAR, SOURCE_FILE VARCHAR, N_ROWS NUMBER, N_NEW NUMBER
+) COMMENT = 'CEDARS prototype: published versions of the ex post results (append-only; the highest SEQ is in effect)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_RESULT (
+  SET_ID VARCHAR, RESULT_ID VARCHAR, STUDY_ID VARCHAR, PROGRAM_YEAR NUMBER,
+  PA VARCHAR, SECTOR VARCHAR, MEASURE_ID VARCHAR,   -- 'All' = any
+  GRR_KWH FLOAT, GRR_THERM FLOAT, NTG_KWH FLOAT, NTG_THERM FLOAT,
+  PUBLISHED DATE, NOTE VARCHAR
+) COMMENT = 'CEDARS prototype: ex post factors (gross realization rate, net-to-gross) in each result set. GRR kWh also applies to kW; GRR therms falls back to GRR kWh';
+
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_RESULT_CURRENT
+  COMMENT = 'CEDARS prototype: the ex post factors in effect (latest result set)'
+AS
+SELECT r.* FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_RESULT r
+ WHERE r.SET_ID = (SELECT SET_ID FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_RESULT_SET
+                    ORDER BY SEQ DESC LIMIT 1);
+
+-- ---------------------------------------------------------------- views the app reads
+-- Deliverable state: Open for comment while the window runs, else the stored status.
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE_V
+  COMMENT = 'CEDARS prototype: deliverables with their state today (Open for comment / Comments closed / Final / Pending) and counts'
+AS
+SELECT d.*,
+       (d.COMMENT_CLOSE IS NOT NULL AND d.STATUS <> 'Draft Comment Closed'
+        AND COALESCE(d.POSTED_AT, d.DRAFT_AT) <= CURRENT_DATE() AND CURRENT_DATE() <= d.COMMENT_CLOSE) AS IS_OPEN,
+       CASE WHEN IS_OPEN THEN 'Open for comment'
+            WHEN d.STATUS = 'Final' THEN 'Final'
+            WHEN d.STATUS IN ('Draft', 'Draft Comment Closed') THEN 'Comments closed'
+            ELSE 'Pending' END AS STATE,
+       (SELECT COUNT(*) FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_COMMENT c
+         WHERE c.DELIVERABLE_ID = d.DELIVERABLE_ID AND c.DELETED_AT IS NULL) AS N_COMMENTS,
+       (SELECT COUNT(*) FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_FILE f
+         WHERE f.DELIVERABLE_ID = d.DELIVERABLE_ID AND f.COMMENT_ID IS NULL AND f.REMOVED_AT IS NULL) AS N_FILES
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE d;
+
+-- Study status: as set in the app, else inferred: Completed once a final report is
+-- posted, Active if anything was posted in the last 24 months, Planning if nothing
+-- is posted yet, else Inactive.
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_STUDY_V
+  COMMENT = 'CEDARS prototype: studies with status (set or inferred), dates, deliverable states and comment counts'
+AS
+WITH d AS (
+  SELECT STUDY_ID,
+         COUNT(*) AS N_DELIVERABLES,
+         COUNT_IF(KIND = 'Final report' AND STATUS = 'Final') AS N_FINAL_REPORTS,
+         COUNT_IF(IS_OPEN) AS N_OPEN,
+         SUM(N_COMMENTS) AS N_COMMENTS,
+         MIN(POSTED_AT) AS FIRST_POSTED, MAX(POSTED_AT) AS LAST_POSTED,
+         MIN(IFF(IS_OPEN, COMMENT_CLOSE, NULL)) AS NEXT_CLOSE,
+         ARRAY_AGG(OBJECT_CONSTRUCT('k', KIND, 's', STATE, 'd', COALESCE(POSTED_AT, DUE_DATE)))
+           WITHIN GROUP (ORDER BY COALESCE(POSTED_AT, DUE_DATE, '2999-12-31'), DELIVERABLE_ID) AS DOTS
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE_V GROUP BY STUDY_ID
+)
+SELECT s.*,
+       COALESCE(s.STATUS,
+         CASE WHEN COALESCE(d.N_FINAL_REPORTS, 0) > 0 THEN 'Completed'
+              WHEN d.LAST_POSTED IS NULL THEN 'Planning'
+              WHEN d.LAST_POSTED >= DATEADD(MONTH, -24, CURRENT_DATE()) THEN 'Active'
+              ELSE 'Inactive' END) AS STATUS_NOW,
+       s.STATUS IS NULL AS STATUS_INFERRED,
+       COALESCE(d.N_DELIVERABLES, 0) AS N_DELIVERABLES, COALESCE(d.N_OPEN, 0) AS N_OPEN,
+       COALESCE(d.N_COMMENTS, 0) AS N_COMMENTS, d.FIRST_POSTED, d.LAST_POSTED, d.NEXT_CLOSE, d.DOTS
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_STUDY s
+  LEFT JOIN d ON d.STUDY_ID = s.STUDY_ID;
+
+-- ---------------------------------------------------------------- seed from PDA
+-- Adds the PDA studies, postings, comments and files that are not there yet.
+-- Rows already present (and anything made in the app) are left as they are, so
+-- edits survive. FORCE = TRUE first removes the PDA rows and reloads them.
+CREATE OR REPLACE PROCEDURE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_SEED(FORCE BOOLEAN)
+RETURNS VARIANT
+LANGUAGE SQL
+AS
+$$
+DECLARE
+  v_at TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP();
+  v_s NUMBER; v_d NUMBER; v_c NUMBER; v_f NUMBER;
+BEGIN
+  IF (:FORCE) THEN
+    DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_FILE WHERE SOURCE = 'PDA';
+    DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_COMMENT WHERE SOURCE = 'PDA';
+    DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE WHERE SOURCE = 'PDA';
+    DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_STUDY WHERE SOURCE = 'PDA';
+  END IF;
+
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_STUDY
+    (STUDY_ID, NAME, ADMIN, ADMINS, LEAD, FIRM, CONTRACT, SEGMENTS, SECTORS, TECH_TAGS, RESEARCH_TYPES,
+     PROGRAM_YEARS, MEASURE_IDS, BUDGET, START_DATE, END_DATE, STATUS, DETAILS, PORTFOLIO_CYCLES,
+     CALMAC_IDS, GROUPING_BASIS, SOURCE, CREATED_AT, CREATED_BY, UPDATED_AT, UPDATED_BY)
+  WITH p AS (
+    SELECT i.STUDY_ID,
+           LISTAGG(DISTINCT i.PORTFOLIO_CYCLE, '; ') AS CYCLES,
+           LISTAGG(DISTINCT i.CALMAC_ID, '; ') AS CALMAC
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_INDEX i
+     WHERE i.ROW_TYPE = 'Posting' GROUP BY i.STUDY_ID
+  ), split AS (
+    SELECT s.STUDY_ID, k.KEY AS F, ARRAY_AGG(DISTINCT TRIM(t.VALUE::VARCHAR)) AS A
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_STUDY s,
+           LATERAL FLATTEN(INPUT => OBJECT_CONSTRUCT('SEC', s.SECTOR_TAGS, 'TEC', s.TECHNOLOGY_TAGS, 'RT', s.RESEARCH_TYPE)) k,
+           LATERAL SPLIT_TO_TABLE(k.VALUE::VARCHAR, ';') t
+     WHERE TRIM(t.VALUE::VARCHAR) <> ''
+     GROUP BY 1, 2
+  ), tags AS (
+    SELECT STUDY_ID, OBJECT_AGG(F, A) AS T FROM split GROUP BY STUDY_ID
+  )
+  SELECT s.STUDY_ID, s.STUDY, r.ADMIN, PARSE_JSON(r.ADMINS), NULL, s.CONTRACTORS, s.CONTRACT,
+         ARRAY_CONSTRUCT(),
+         COALESCE(tg.T:SEC::ARRAY, ARRAY_CONSTRUCT()),
+         COALESCE(tg.T:TEC::ARRAY, ARRAY_CONSTRUCT()),
+         COALESCE(tg.T:RT::ARRAY, ARRAY_CONSTRUCT()),
+         PARSE_JSON(r.PROGRAM_YEARS), ARRAY_CONSTRUCT(), NULL, s.FIRST_POSTED, NULL, NULL,
+         dx.SUMMARY, p.CYCLES, p.CALMAC, s.GROUPING_BASIS, 'PDA', :v_at, 'PDA index', :v_at, 'PDA index'
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_STUDY s
+    JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_STUDY_RULE r ON r.STUDY_ID = s.STUDY_ID
+    LEFT JOIN p ON p.STUDY_ID = s.STUDY_ID
+    LEFT JOIN tags tg ON tg.STUDY_ID = s.STUDY_ID
+    LEFT JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_INDEX dx
+      ON dx.ROW_TYPE = 'Posting' AND dx.PDA_ID = r.DETAILS_PDA_ID
+   WHERE NOT EXISTS (SELECT 1 FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_STUDY e WHERE e.STUDY_ID = s.STUDY_ID);
+  v_s := SQLROWCOUNT;
+
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE
+    (DELIVERABLE_ID, STUDY_ID, PDA_ID, KIND, TITLE, WORK_PRODUCT, STATUS, POSTED_AT, DRAFT_AT, FINAL_AT,
+     DUE_DATE, COMMENT_CLOSE, CLOSE_SOURCE, CLOSE_TEXT, POSTING_PARTY, SUMMARY, PDA_LINK, CALMAC_ID,
+     SOURCE, CREATED_AT, CREATED_BY, UPDATED_AT, UPDATED_BY)
+  SELECT 'P' || i.PDA_ID, i.STUDY_ID, i.PDA_ID, r.KIND, i.TITLE, i.WORK_PRODUCT,
+         IFF(r.IS_DRAFT, 'Draft', 'Final'), i.POSTING_DATE,
+         IFF(r.IS_DRAFT, i.POSTING_DATE, NULL), IFF(r.IS_DRAFT, NULL, i.POSTING_DATE), NULL,
+         r.COMMENT_CLOSE, r.CLOSE_SOURCE, r.CLOSE_TEXT, i.POSTING_PARTY, i.SUMMARY, i.PDA_LINK, i.CALMAC_ID,
+         'PDA', :v_at, 'PDA index', :v_at, 'PDA index'
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_INDEX i
+    JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_POSTING_RULE r ON r.PDA_ID = i.PDA_ID
+   WHERE i.ROW_TYPE = 'Posting'
+     AND NOT EXISTS (SELECT 1 FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_DELIVERABLE e
+                      WHERE e.DELIVERABLE_ID = 'P' || i.PDA_ID);
+  v_d := SQLROWCOUNT;
+
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_COMMENT
+    (COMMENT_ID, STUDY_ID, DELIVERABLE_ID, PDA_COMMENT_ID, AUTHOR, AUTHOR_INFERRED, ORG, ROLE, ON_BEHALF,
+     SECTION, SUBJECT, COMMENT_TYPE, BODY, ATTACHMENT_NAME, ATTACHMENT_PATH, RESPONSE, RESPONSE_BY,
+     RESPONSE_DATE, SUBMITTED_AT, EDITED_AT, DELETED_AT, CREATED_BY, SOURCE)
+  SELECT 'K' || c.COMMENT_ID, c.STUDY_ID, 'P' || c.PDA_ID, c.COMMENT_ID, COALESCE(c.COMMENTER, 'Unknown'),
+         c.COMMENTER_INFERRED, NULL, 'Stakeholder', NULL, c.SECTION, c.SUBJECT, c.COMMENT_TYPE,
+         c.COMMENT_TEXT, c.ATTACHMENT, fa.STAGE_PATH,
+         c.RESPONSE, c.RESPONSE_BY, c.RESPONSE_DATE, c.COMMENT_DATE::TIMESTAMP_TZ, NULL, NULL, 'PDA index', 'PDA'
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_COMMENT c
+    LEFT JOIN (SELECT COMMENT_ID, MIN(STAGE_PATH) AS STAGE_PATH
+                 FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_FILE
+                WHERE COMMENT_ID IS NOT NULL AND STAGE_PATH IS NOT NULL GROUP BY COMMENT_ID) fa
+      ON fa.COMMENT_ID = c.COMMENT_ID
+   WHERE NOT EXISTS (SELECT 1 FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_COMMENT e
+                      WHERE e.COMMENT_ID = 'K' || c.COMMENT_ID);
+  v_c := SQLROWCOUNT;
+
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_FILE
+    (FILE_ID, STUDY_ID, DELIVERABLE_ID, COMMENT_ID, ROLE, FILE_NAME, STAGE_PATH, SIZE_BYTES, AVAILABLE,
+     NOTE, SOURCE, UPLOADED_AT, UPLOADED_BY, REMOVED_AT)
+  SELECT 'F' || ROW_NUMBER() OVER (ORDER BY f.STUDY_ID, f.PDA_ID, f.COMMENT_ID NULLS FIRST, f.ORIGINAL_FILE_NAME, f.PATH_IN_ZIP),
+         f.STUDY_ID, 'P' || f.PDA_ID, IFF(f.COMMENT_ID IS NULL, NULL, 'K' || f.COMMENT_ID),
+         REGEXP_REPLACE(f.ROLE, ' \\(comment [0-9]+\\)', ''), f.ORIGINAL_FILE_NAME, f.STAGE_PATH, f.SIZE_BYTES,
+         f.STAGE_PATH IS NOT NULL, IFF(f.STAGE_PATH IS NULL, f.STATUS, NULL), 'PDA', :v_at, 'PDA index', NULL
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_PDA_FILE f
+   WHERE REGEXP_LIKE(f.STUDY_ID, 'S[0-9]{4}')
+     AND NOT EXISTS (SELECT 1 FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_FILE e WHERE e.SOURCE = 'PDA');
+  v_f := SQLROWCOUNT;
+
+  RETURN OBJECT_CONSTRUCT('studies', :v_s, 'deliverables', :v_d, 'comments', :v_c, 'files', :v_f);
+END;
+$$;
+
+-- ---------------------------------------------------------------- claims to apply results to
+-- Loaded claims grouped by year x quarter x PA x program x sector x segment x
+-- measure, with the electric / gas split of TSB and benefits and the claimed
+-- net-to-gross, so ex post factors can be applied per fuel. Rebuilt by
+-- CEDARS_PROTO_EVAL_BUILD_BASE (the app calls it when the claims are newer).
+CREATE OR REPLACE PROCEDURE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_BUILD_BASE()
+RETURNS NUMBER
+LANGUAGE SQL
+AS
+$$
+BEGIN
+  CREATE OR REPLACE TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_CLAIM_BASE
+    COMMENT = 'CEDARS prototype: loaded claims by year x quarter x PA x program x sector x segment x measure, with the electric / gas split, for applying ex post results'
+  AS
+  SELECT c.PROGRAM_YEAR, c.QUARTER, c.PA, c.PROGRAM_ID, ANY_VALUE(c.PROGRAM_NAME) AS PROGRAM_NAME,
+         c.SECTOR, c.SEGMENT, COALESCE(r.MEASURE_ID, '(none)') AS MEASURE_ID,
+         ANY_VALUE(c.MEASURE_DESCRIPTION) AS MEASURE_DESCRIPTION, ANY_VALUE(c.MEASURE_GROUP) AS MEASURE_GROUP,
+         COUNT(*) AS N_CLAIMS, SUM(c.EXPENDITURE) AS EXPENDITURE, SUM(c.TSB) AS TSB,
+         SUM(c.TSB * COALESCE(r.ELECTRIC_BENEFITS::FLOAT / NULLIF(r.ELECTRIC_BENEFITS::FLOAT + r.GAS_BENEFITS::FLOAT, 0), 1)) AS TSB_ELEC,
+         SUM(c.CE_BENEFITS) AS CE_BENEFITS,
+         SUM(c.CE_BENEFITS * COALESCE(r.ELECTRIC_BENEFITS::FLOAT / NULLIF(r.ELECTRIC_BENEFITS::FLOAT + r.GAS_BENEFITS::FLOAT, 0), 1)) AS CE_BENEFITS_ELEC,
+         SUM(c.TRC_COST) AS TRC_COST, SUM(c.PAC_COST) AS PAC_COST,
+         SUM(c.FY_NET_KWH) AS FY_NET_KWH, SUM(c.FY_NET_KW) AS FY_NET_KW, SUM(c.FY_NET_THERM) AS FY_NET_THERM,
+         SUM(r.FIRST_YEAR_GROSS_KWH::FLOAT) AS FY_GROSS_KWH, SUM(r.FIRST_YEAR_GROSS_THERM::FLOAT) AS FY_GROSS_THERM,
+         MAX(c.BUILT_AT) AS BUILT_AT
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CLAIM c
+    JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM r ON r.CLAIM_ID = c.CLAIM_ID AND r.BATCH_ID = c.BATCH_ID
+   GROUP BY c.PROGRAM_YEAR, c.QUARTER, c.PA, c.PROGRAM_ID, c.SECTOR, c.SEGMENT, COALESCE(r.MEASURE_ID, '(none)');
+  RETURN (SELECT COUNT(*) FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_CLAIM_BASE);
+END;
+$$;
+
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_BUILD_BASE();
+
+-- Each claim group with the most specific result in effect for its year
+-- (measure 4 > sector 2 > PA 1), and its evaluated values: GRR scales gross
+-- savings, a published NTG replaces the claimed one (net / gross). Costs stay as
+-- filed; there is no CET rerun here, so evaluated values are approximate.
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_CLAIM_V
+  COMMENT = 'CEDARS prototype: claim groups with the ex post result in effect and evaluated TSB, benefits and net savings (approximate: no CET rerun)'
+AS
+WITH m AS (
+  SELECT b.*, r.RESULT_ID, r.STUDY_ID, r.GRR_KWH, r.GRR_THERM, r.NTG_KWH, r.NTG_THERM
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_CLAIM_BASE b
+    LEFT JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_RESULT_CURRENT r
+      ON r.PROGRAM_YEAR = b.PROGRAM_YEAR
+     AND (r.PA = 'All' OR r.PA = b.PA)
+     AND (r.SECTOR = 'All' OR r.SECTOR = b.SECTOR)
+     AND (r.MEASURE_ID = 'All' OR r.MEASURE_ID = b.MEASURE_ID)
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY b.PROGRAM_YEAR, b.QUARTER, b.PA, b.PROGRAM_ID, b.SECTOR, b.SEGMENT, b.MEASURE_ID
+    ORDER BY IFF(r.MEASURE_ID <> 'All', 4, 0) + IFF(r.SECTOR <> 'All', 2, 0) + IFF(r.PA <> 'All', 1, 0) DESC NULLS LAST,
+             r.PUBLISHED DESC NULLS LAST, r.RESULT_ID) = 1
+), f AS (
+  SELECT m.*,
+         IFF(RESULT_ID IS NULL, 1, COALESCE(GRR_KWH, 1)
+           * IFF(NTG_KWH IS NULL, 1, COALESCE(NTG_KWH / NULLIF(FY_NET_KWH / NULLIF(FY_GROSS_KWH, 0), 0), 1))) AS F_ELEC,
+         IFF(RESULT_ID IS NULL, 1, COALESCE(GRR_THERM, GRR_KWH, 1)
+           * IFF(NTG_THERM IS NULL, 1, COALESCE(NTG_THERM / NULLIF(FY_NET_THERM / NULLIF(FY_GROSS_THERM, 0), 0), 1))) AS F_GAS
+    FROM m
+)
+SELECT f.*, RESULT_ID IS NOT NULL AS EVALUATED,
+       TSB_ELEC * F_ELEC + (TSB - TSB_ELEC) * F_GAS AS EV_TSB,
+       CE_BENEFITS_ELEC * F_ELEC + (CE_BENEFITS - CE_BENEFITS_ELEC) * F_GAS AS EV_CE_BENEFITS,
+       FY_NET_KWH * F_ELEC AS EV_FY_NET_KWH, FY_NET_KW * F_ELEC AS EV_FY_NET_KW,
+       FY_NET_THERM * F_GAS AS EV_FY_NET_THERM
+  FROM f;
+
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_EVAL_SEED(FALSE);
+*
+ˆÅéŸ 9053e95c4ea9215735798c5474b455ad
 ¬ø
 cedars_app/sql/06_cet.sql˜æ-- ==========================================================================
 -- 06 -- CEDARS prototype: CET sandbox (ReCET) and Under the hood
@@ -9556,114 +10702,6 @@ SELECT v.PA, v.PROGRAM_YEAR, v.SERIES, v.BUDGET, r.REF_SERIES, r.REF_BUDGET,
   FROM v LEFT JOIN ref r ON r.PA = v.PA AND r.PROGRAM_YEAR = v.PROGRAM_YEAR;
 *
 ∫ÇçŸ 7e880d19c1aeffe340a71e7003b837c4
-Á/
-$cedars_app/sql/02_claims_landing.sqlí/-- ==========================================================================
--- 02 -- CEDARS prototype: raw claims landing, held batches, batch log
--- ==========================================================================
--- CEDARS_PROTO_RAW_CLAIM keeps the raw upload's shape exactly (the 365 columns
--- of DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS, as the EE Ops CEDARS ETL reads them)
--- plus BATCH_ID / LOADED_AT. CEDARS_PROTO_HOLD_CLAIM has the same shape and
--- holds batches that have "not arrived yet"; CEDARS_PROTO_LOAD_BATCH (03) moves
--- one into raw and rebuilds, CEDARS_PROTO_ROLLBACK_BATCH moves it back.
---
--- Seed (re-runnable: replaces the seeded batches):
---   2024    all_pas_confirmed_claims_records_2024.zip   loaded
---   2025    all_pas_confirmed_claims_records_2025.zip   loaded
---   2026Q1  all_pas_confirmed_claims_records_2026.zip   loaded  (claim quarter 2026Q1)
---   2026Q2  all_pas_confirmed_claims_records_2026.zip   held    (claim quarter 2026Q2)
--- EE Ops tables are read only.
--- ==========================================================================
-
-USE ROLE CPUC_ED_TITLE20_RL;
-USE WAREHOUSE CPUC_ED_TITLE20_S_WH;
-USE SCHEMA CPUC_ED_DB.ENERGY_EFFICIENCY;
-
-CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
-  LIKE CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS;
-ALTER TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM ADD COLUMN IF NOT EXISTS BATCH_ID VARCHAR;
-ALTER TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM ADD COLUMN IF NOT EXISTS LOADED_AT TIMESTAMP_LTZ;
-COMMENT ON TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM IS
-  'CEDARS prototype: raw claims as uploaded (CEDARS all-PA claims records shape) + BATCH_ID, LOADED_AT';
-
-CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM
-  LIKE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM;
-COMMENT ON TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM IS
-  'CEDARS prototype: claim batches waiting to be loaded (same shape as CEDARS_PROTO_RAW_CLAIM)';
-
-CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH (
-  BATCH_ID        VARCHAR,
-  LABEL           VARCHAR,
-  SOURCE_FILE     VARCHAR,
-  SOURCE_PERIOD   VARCHAR,
-  CLAIM_QUARTERS  VARCHAR,
-  N_ROWS          NUMBER,
-  N_PAS           NUMBER,
-  TSB             FLOAT,
-  TOTAL_EXPENDITURE FLOAT,
-  STATUS          VARCHAR,        -- LOADED | HELD
-  SEQ             NUMBER,         -- filing order
-  LOADED_AT       TIMESTAMP_LTZ,
-  HELD_AT         TIMESTAMP_LTZ,
-  UPDATED_AT      TIMESTAMP_LTZ,
-  NOTE            VARCHAR
-) COMMENT = 'CEDARS prototype: one row per claims batch (filing period), loaded or held';
-
-CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH_EVENT (
-  AT        TIMESTAMP_LTZ,
-  BATCH_ID  VARCHAR,
-  ACTION    VARCHAR,              -- SEED | LOAD | ROLLBACK | BUILD
-  N_ROWS    NUMBER,
-  ACTOR     VARCHAR,
-  DETAIL    VARIANT
-) COMMENT = 'CEDARS prototype: every batch load, rollback and build';
-
--- ---------------------------------------------------------------- seed
-DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
-DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
-
-INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
-SELECT c.*, CASE WHEN c.SOURCE_YEAR = 2026 THEN c.CLAIM_YEAR_QUARTER ELSE TO_VARCHAR(c.SOURCE_YEAR) END, CURRENT_TIMESTAMP()
-  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS c
- WHERE c.SOURCE_YEAR IN (2024, 2025) OR (c.SOURCE_YEAR = 2026 AND c.CLAIM_YEAR_QUARTER = '2026Q1');
-
-INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM
-SELECT c.*, c.CLAIM_YEAR_QUARTER, NULL
-  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.DATA_CLEAN_ALL_PAS_CLAIMS_RECORDS c
- WHERE c.SOURCE_YEAR = 2026 AND c.CLAIM_YEAR_QUARTER = '2026Q2';
-
-DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
-INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH
-  (BATCH_ID, LABEL, SOURCE_FILE, SOURCE_PERIOD, CLAIM_QUARTERS, N_ROWS, N_PAS, TSB, TOTAL_EXPENDITURE,
-   STATUS, SEQ, LOADED_AT, HELD_AT, UPDATED_AT, NOTE)
-SELECT BATCH_ID,
-       IFF(LENGTH(BATCH_ID) = 4, 'PY' || BATCH_ID || ' claims (full year)', 'PY' || LEFT(BATCH_ID, 4) || ' ' || RIGHT(BATCH_ID, 2) || ' claims'),
-       ANY_VALUE(SOURCE_FILE), ANY_VALUE(SOURCE_PERIOD),
-       LISTAGG(DISTINCT CLAIM_YEAR_QUARTER, ',') WITHIN GROUP (ORDER BY CLAIM_YEAR_QUARTER),
-       COUNT(*), COUNT(DISTINCT PA),
-       SUM(IFF(EXCLUDE_FROM_CE_FLAG = 'True', 0, TOTAL_SYSTEM_BENEFIT)),
-       SUM(COALESCE(WEIGHTED_PROGRAM_COST, 0) + COALESCE(END_USER_REBATE, 0) + COALESCE(INCENTIVE_TO_OTHERS, 0)
-           + COALESCE(DIRECT_INSTALL_LABOR, 0) + COALESCE(DIRECT_INSTALL_MATERIALS, 0)),
-       STATUS, DECODE(BATCH_ID, '2024', 1, '2025', 2, '2026Q1', 3, '2026Q2', 4),
-       IFF(STATUS = 'LOADED', CURRENT_TIMESTAMP(), NULL), IFF(STATUS = 'HELD', CURRENT_TIMESTAMP(), NULL),
-       CURRENT_TIMESTAMP(),
-       IFF(STATUS = 'HELD', 'Real CEDARS rows held back to try loading the next batch', NULL)
-  FROM (
-    SELECT r.*, 'LOADED' AS STATUS
-      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM r WHERE r.BATCH_ID IN ('2024', '2025', '2026Q1')
-    UNION ALL
-    SELECT h.*, 'HELD'
-      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_HOLD_CLAIM h WHERE h.BATCH_ID = '2026Q2'
-  )
- GROUP BY BATCH_ID, STATUS;
-
-INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH_EVENT (AT, BATCH_ID, ACTION, N_ROWS, ACTOR, DETAIL)
-SELECT CURRENT_TIMESTAMP(), BATCH_ID, 'SEED', N_ROWS, CURRENT_USER(), OBJECT_CONSTRUCT('status', STATUS, 'source_file', SOURCE_FILE)
-  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH WHERE BATCH_ID IN ('2024', '2025', '2026Q1', '2026Q2');
-
-SELECT BATCH_ID, STATUS, N_ROWS, N_PAS, CLAIM_QUARTERS, ROUND(TSB / 1e6, 1) AS TSB_M
-  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BATCH ORDER BY SEQ;
-*
-∫ÇçŸ 265937f6f600191856332dd3351c4342
 •v
 cedars_app/sql/03_build.sqlŸu-- ==========================================================================
 -- 03 -- CEDARS prototype: the build, batch load / rollback, checks
@@ -9924,7 +10962,7 @@ $$;
 CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_BUILD();
 *
 ∫ÇçŸ f5443384a670813edde933ac1cd380fb
-Í
+Ï
 cedars_app/app.ymlßversion: 2
 runtime: node
 
@@ -9938,7 +10976,7 @@ compute_resource: SERVERLESS
 
 # Display metadata.
 label: 'CEDARS Rebuilt'
-description: 'Proof of concept of the California Energy Data and Reporting System on real CEDARS claims (PY2024‚Äì2026) and budget filings'
+description: 'Proof of concept of the California Energy Data and Reporting System on real CEDARS claims (PY2016‚Äì2026) and budget filings'
 icon: public/icon.svg
 
 # Serverless only: the path Snowflake checks to decide whether a new version is
@@ -9975,5 +11013,5 @@ run:
 # environment_variables:
 #   - name: LOG_LEVEL
 #     value: "INFO"
-*
-ãôçŸ cb8e06eab537c466094d71dd03c5b5ba
+,
+ùãêŸ""74ecdf10100fb68b726ed0105c26ed4a"

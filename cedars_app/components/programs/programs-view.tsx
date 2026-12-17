@@ -2,8 +2,8 @@
 
 /**
  * Programs and Claims: one program year at a time. The header picks the year
- * (with its status), the PA and optionally one program; the job timeline is
- * the tab bar (Overview, File claims, Annual report, Evaluation results).
+ * (with its status), the PA and optionally one program; tabs are Overview,
+ * Quarterly claims (Q1-Q4) and Annual report.
  * State lives in the URL: ?year=&pa=&prg=&tab=&q=
  */
 
@@ -15,22 +15,28 @@ import { FilingsTab } from '@/components/programs/filings';
 import { OverviewTab } from '@/components/programs/overview';
 import { PAS, paShort } from '@/lib/cedars-meta';
 import {
+  ALL_TABS,
+  CYCLE,
+  cycleStart,
   defaultQuarter,
+  FIRST_YEAR,
   isoToday,
   jobs,
+  LAST_YEAR,
   PROGRAM_YEARS,
-  shortDate,
+  range,
+  spanStart,
   STATUS_COLOR,
   tabOpen,
   TABS,
+  yearsLabel,
   yearStatus,
   type CalendarData,
-  type Job,
   type TabKey,
 } from '@/lib/programs-calendar';
 import type { ProgramRow } from '@/lib/programs-types';
 import { useMeta } from '@/lib/use-meta';
-import { ChevronDown, X } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, X } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -59,15 +65,15 @@ export function ProgramsView() {
   const today = isoToday();
   const thisYear = Number(today.slice(0, 4));
   const yParam = Number(params.get('year'));
-  const year = (PROGRAM_YEARS as readonly number[]).includes(yParam)
+  const year = PROGRAM_YEARS.includes(yParam)
     ? yParam
-    : (PROGRAM_YEARS as readonly number[]).includes(thisYear)
+    : PROGRAM_YEARS.includes(thisYear)
       ? thisYear
       : 2026;
   const pa = PAS.some((p) => p.id === params.get('pa')) ? params.get('pa')! : 'All';
   const prg = params.get('prg') || null;
   const tParam = params.get('tab') as TabKey | null;
-  const tab: TabKey = tParam && TABS.some(([k]) => k === tParam) && tabOpen(tParam, year, today) ? tParam : 'overview';
+  const tab: TabKey = tParam && ALL_TABS.includes(tParam) && tabOpen(tParam, year, today) ? tParam : 'overview';
 
   const { data: meta } = useMeta();
   const { data: list, error } = usePrograms(year, pa);
@@ -123,11 +129,11 @@ export function ProgramsView() {
           <ProgramSearch programs={programs} program={program} pa={pa} onPick={(p) => set(p ? { prg: p.id, pa: p.pa } : { prg: null })} />
         </div>
       </div>
-      <JobTabs year={year} today={today} cal={cal} tab={tab} quarter={quarter} onTab={(t, q) => set(q ? { tab: t, quarter: q } : { tab: t })} />
+      <ViewTabs year={year} today={today} tab={tab} onTab={(t) => set({ tab: t })} />
       {error ? (
         <p className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">{error.message}</p>
       ) : tab === 'overview' ? (
-        <OverviewTab {...props} plan={list?.plan ?? []} quartersLoaded={list?.quartersLoaded ?? {}} loading={!list} />
+        <OverviewTab {...props} plan={list?.plan ?? []} quartersLoaded={list?.quartersLoaded ?? {}} loading={!list} budgets={list?.budgetsLoaded ?? true} />
       ) : tab === 'claims' ? (
         <FilingsTab {...props} />
       ) : tab === 'annual' ? (
@@ -191,22 +197,49 @@ function YearPill({
   );
 }
 
+type Zoom = 'year' | 'cycle' | 'span';
+
+/**
+ * Calendar-style picker: years of one 2024-aligned four-year cycle; zoom out
+ * to the cycles of an eight-year span, then to the spans; pick to dial back in.
+ */
 function YearPicker({ year, today, meta, onPick }: { year: number; today: string; meta: ReturnType<typeof useMeta>['data']; onPick: (y: number) => void }) {
   const [open, setOpen] = useState(false);
+  const [zoom, setZoom] = useState<Zoom>('year');
+  const [from, setFrom] = useState(cycleStart(year));
   const wrap = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
+    setZoom('year');
+    setFrom(cycleStart(year));
     const close = (e: MouseEvent) => {
       if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
     };
     document.addEventListener('mousedown', close);
     return () => document.removeEventListener('mousedown', close);
-  }, [open]);
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const step = (d: number) => {
-    const i = PROGRAM_YEARS.indexOf(year as (typeof PROGRAM_YEARS)[number]);
-    const y = PROGRAM_YEARS[Math.max(0, Math.min(PROGRAM_YEARS.length - 1, i + d))];
+    const y = Math.max(FIRST_YEAR, Math.min(LAST_YEAR, year + d));
     if (y !== year) onPick(y);
+  };
+  const size = zoom === 'year' ? 4 : zoom === 'cycle' ? 8 : 16;
+  const lo = zoom === 'span' ? FIRST_YEAR : from;
+  const hi = zoom === 'span' ? LAST_YEAR : Math.min(LAST_YEAR, from + size - 1);
+  const canPrev = zoom !== 'span' && from - size >= FIRST_YEAR;
+  const canNext = zoom !== 'span' && from + size <= LAST_YEAR;
+  const move = (d: number) => setFrom((f) => f + d * size);
+  const pick = (y: number) => {
+    setOpen(false);
+    onPick(y);
+    btn.current?.focus();
+  };
+  const loadedQ = (y: number) => (meta?.years.find((x) => Number(x.year) === y)?.quarters.length ?? 0);
+  const blockNote = (f: number, n: number) => {
+    const ys = range(f, n).filter((y) => y <= LAST_YEAR);
+    const q = ys.reduce((a, y) => a + loadedQ(y), 0);
+    const plan = ys.every((y) => y > CYCLE.to);
+    return plan ? 'Planning years' : `${q} of ${ys.length * 4} quarters loaded`;
   };
   return (
     <div ref={wrap} className="relative pt-2.5">
@@ -217,7 +250,7 @@ function YearPicker({ year, today, meta, onPick }: { year: number; today: string
         big
         on
         refProp={btn}
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`Program year PY${year}. Choose another year`}
         onClick={() => setOpen((o) => !o)}
@@ -229,6 +262,8 @@ function YearPicker({ year, today, meta, onPick }: { year: number; today: string
       {open && (
         <div
           className="pypop"
+          role="dialog"
+          aria-label="Choose program year"
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               setOpen(false);
@@ -236,27 +271,73 @@ function YearPicker({ year, today, meta, onPick }: { year: number; today: string
             }
           }}
         >
-          <div className="pyh">Program year · 2024–2027 cycle</div>
-          <div className="pyg" role="listbox" aria-label="Program year">
-            {PROGRAM_YEARS.map((y) => (
-              <YearPill
-                key={y}
-                year={y}
-                today={today}
-                meta={meta}
-                on={y === year}
-                role="option"
-                aria-selected={y === year}
-                onClick={() => {
-                  setOpen(false);
-                  onPick(y);
-                  btn.current?.focus();
-                }}
-              />
-            ))}
+          <div className="pycal">
+            <button type="button" className="pynav" aria-label="Previous" disabled={!canPrev} onClick={() => move(-1)}>
+              <ChevronLeft size={16} />
+            </button>
+            <button
+              type="button"
+              className="pyzoom"
+              disabled={zoom === 'span'}
+              title={zoom === 'span' ? 'All years' : `Zoom out to ${zoom === 'year' ? 'the eight-year view' : 'all years'}`}
+              onClick={() => {
+                if (zoom === 'year') {
+                  setZoom('cycle');
+                  setFrom(spanStart(from));
+                } else setZoom('span');
+              }}
+            >
+              {zoom === 'year' ? `${yearsLabel(lo, hi - lo + 1)} cycle` : zoom === 'cycle' ? `${yearsLabel(lo, hi - lo + 1)}` : `${FIRST_YEAR}–${LAST_YEAR}`}
+              {zoom !== 'span' && <ChevronUp size={14} aria-hidden="true" />}
+            </button>
+            <button type="button" className="pynav" aria-label="Next" disabled={!canNext} onClick={() => move(1)}>
+              <ChevronRight size={16} />
+            </button>
           </div>
+          {zoom === 'year' ? (
+            <div className="pyg" role="listbox" aria-label="Program year">
+              {range(from, 4)
+                .filter((y) => y <= LAST_YEAR)
+                .map((y) => (
+                  <YearPill key={y} year={y} today={today} meta={meta} on={y === year} role="option" aria-selected={y === year} onClick={() => pick(y)} />
+                ))}
+            </div>
+          ) : (
+            <div className="pyblk" role="listbox" aria-label={zoom === 'cycle' ? 'Four-year cycle' : 'Eight-year span'}>
+              {(zoom === 'cycle' ? [from, from + 4] : range(0, Math.ceil((LAST_YEAR - FIRST_YEAR + 1) / 8)).map((i) => FIRST_YEAR + i * 8))
+                .filter((f) => f <= LAST_YEAR)
+                .map((f) => {
+                  const n = zoom === 'cycle' ? 4 : 8;
+                  const on = year >= f && year < f + n;
+                  return (
+                    <button
+                      key={f}
+                      type="button"
+                      role="option"
+                      aria-selected={on}
+                      className={`pyb ${on ? 'on' : ''}`}
+                      onClick={() => {
+                        setFrom(f);
+                        setZoom(zoom === 'cycle' ? 'year' : 'cycle');
+                      }}
+                    >
+                      <b>{yearsLabel(f, Math.min(n, LAST_YEAR - f + 1))}</b>
+                      <small>{f === CYCLE.from && n === 4 ? 'Current cycle · budgets loaded' : blockNote(f, n)}</small>
+                      <span className="pybq" aria-hidden="true">
+                        {range(f, n)
+                          .filter((y) => y <= LAST_YEAR)
+                          .map((y) => (
+                            <i key={y} className={y === year ? 'cur' : ''} style={{ opacity: y > CYCLE.to ? 0.25 : 0.35 + (loadedQ(y) / 4) * 0.65 }} />
+                          ))}
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
           <p className="mt-2.5 text-[13px] text-muted-foreground">
-            2028 onward lives on <Link className="text-link underline" href="/business-plans">Business plans</Link>.
+            Claims from PY{FIRST_YEAR}. Program budgets are loaded for {CYCLE.from}–{CYCLE.to} only; other years show none loaded. Planning
+            for {CYCLE.to + 1} onward is on <Link className="text-link underline" href="/business-plans">Business plans</Link>.
           </p>
         </div>
       )}
@@ -321,91 +402,28 @@ function ProgramSearch({
   );
 }
 
-/* ------------------------------------------------------- job timeline tabs */
+/* ------------------------------------------------------------------- tabs */
 
-const GROUPS: { key: TabKey | 'plan'; name: string; jobs: string[] }[] = [
-  { key: 'plan', name: 'Plan', jobs: ['plan', 'tual'] },
-  { key: 'overview', name: 'Overview', jobs: ['start'] },
-  { key: 'claims', name: 'File claims', jobs: ['q1', 'q2', 'q3', 'q4'] },
-  { key: 'annual', name: 'Report', jobs: ['ar'] },
-  { key: 'evres', name: 'Evaluation', jobs: ['ep'] },
-];
-
-const STATE_WORD = { done: 'Complete', held: 'Waiting to load', late: 'Past due', todo: 'To do' } as const;
-
-function JobTabs({
-  year, today, cal, tab, quarter, onTab,
-}: {
-  year: number;
-  today: string;
-  cal: CalendarData;
-  tab: TabKey;
-  quarter: string;
-  onTab: (t: TabKey, q?: string) => void;
-}) {
-  const J = jobs(year, today, cal);
-  const next = J.findIndex((j) => j.date > today);
-  const cell = (j: Job, i: number) => {
-    const qon = tab === 'claims' && j.quarter === quarter;
-    return (
-      <span
-        key={j.key}
-        className={`pj ${j.state} ${i === 0 ? 'first' : ''} ${i === next && i > 0 ? 'tdy' : ''} ${qon ? 'qon' : ''}`}
-        title={`${j.detail}\n${shortDate(j.date)} · ${STATE_WORD[j.state]}`}
-        onClick={
-          j.quarter && tabOpen('claims', year, today)
-            ? (e) => {
-                e.stopPropagation();
-                onTab('claims', j.quarter!);
-              }
-            : undefined
-        }
-      >
-        <b />
-        <span>{j.label}</span>
-        <small>{shortDate(j.date)}</small>
-      </span>
-    );
-  };
+function ViewTabs({ year, today, tab, onTab }: { year: number; today: string; tab: TabKey; onTab: (t: TabKey) => void }) {
   return (
-    <div className="ptw">
-      <div className="ptl" role="tablist" aria-label={`PY${year} jobs`} style={{ minWidth: J.length * 100 }}>
-        {GROUPS.map((g) => {
-          const js = J.filter((j) => g.jobs.includes(j.key));
-          const say = js.map((j) => `${j.label} ${STATE_WORD[j.state].toLowerCase()}`).join(', ');
-          if (g.key === 'plan') {
-            return (
-              <div key={g.key} className="pt lnk" style={{ flex: `${js.length} 1 0` }}>
-                <span className="pn">{g.name}</span>
-                <span className="ptj">
-                  {js.map((j) => (
-                    <Link key={j.key} href={j.href!} className="contents" aria-label={`${j.label}: opens the ${j.label === 'TUAL' ? 'TUAL' : 'Business plans'} page`}>
-                      {cell(j, J.indexOf(j))}
-                    </Link>
-                  ))}
-                </span>
-              </div>
-            );
-          }
-          const open = tabOpen(g.key, year, today);
-          return (
-            <button
-              key={g.key}
-              type="button"
-              role="tab"
-              aria-selected={tab === g.key}
-              aria-disabled={!open || undefined}
-              aria-label={`${g.name}: ${say}${open ? '' : `, opens when PY${year} starts`}`}
-              className={`pt ${tab === g.key ? 'on' : ''}`}
-              style={{ flex: `${js.length} 1 0` }}
-              onClick={() => open && onTab(g.key as TabKey)}
-            >
-              <span className="pn">{g.name}</span>
-              <span className="ptj">{js.map((j) => cell(j, J.indexOf(j)))}</span>
-            </button>
-          );
-        })}
-      </div>
+    <div className="pvt" role="tablist" aria-label={`PY${year} views`}>
+      {TABS.map(([k, label]) => {
+        const open = tabOpen(k, year, today);
+        return (
+          <button
+            key={k}
+            type="button"
+            role="tab"
+            aria-selected={tab === k}
+            aria-disabled={!open || undefined}
+            title={open ? undefined : `Opens when PY${year} starts`}
+            className={tab === k ? 'on' : ''}
+            onClick={() => open && onTab(k)}
+          >
+            {label}
+          </button>
+        );
+      })}
     </div>
   );
 }

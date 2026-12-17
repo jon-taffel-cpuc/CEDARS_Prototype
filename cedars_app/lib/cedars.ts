@@ -3,6 +3,7 @@
  * dimension expressions (whitelisted), and the error response. Server only.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { snowflake } from '@/lib/snowflake';
 import { PA_IDS, paShort } from '@/lib/cedars-meta';
 import { isSarError } from '@snowflake/sar-sdk';
@@ -91,8 +92,19 @@ export const labelFor = (dim: string, v: unknown) => (dim === 'PA' ? paShort(Str
 export const n = (v: unknown) => (v === null || v === undefined || v === '' ? 0 : Number(v));
 export const nOrNull = (v: unknown) => (v === null || v === undefined || v === '' ? null : Number(v));
 
+/** SQL run inside `captureSql`, for the AI assistant's "thinking and code" trace. */
+export type SqlRun = { sql: string; binds: (string | number)[]; rows: number; ms: number };
+const sqlLog = new AsyncLocalStorage<SqlRun[]>();
+export async function captureSql<T>(fn: () => Promise<T>): Promise<{ value: T; sql: SqlRun[] }> {
+  const log: SqlRun[] = [];
+  const value = await sqlLog.run(log, fn);
+  return { value, sql: log };
+}
+
 export async function rows<R = Record<string, unknown>>(sql: string, binds: (string | number)[] = []) {
+  const t0 = Date.now();
   const res = await snowflake.query<R>(sql, { binds });
+  sqlLog.getStore()?.push({ sql: sql.replace(/\n\s+/g, '\n  ').trim(), binds, rows: res.rows.length, ms: Date.now() - t0 });
   return res.rows;
 }
 

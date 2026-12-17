@@ -9,16 +9,28 @@
  * either. Other jobs follow the CEDARS calendar dates.
  */
 
-export const PROGRAM_YEARS = [2024, 2025, 2026, 2027] as const;
+/** Claims are loaded from PY2016; 2028-2031 are business-plan (planning) years. */
+export const FIRST_YEAR = 2016;
+export const LAST_YEAR = 2031;
+export const PROGRAM_YEARS: readonly number[] = Array.from({ length: LAST_YEAR - FIRST_YEAR + 1 }, (_, i) => FIRST_YEAR + i);
+/** The cycle with program budgets loaded. Other years show budgets as "none loaded". */
 export const CYCLE = { from: 2024, to: 2027 } as const;
+export const budgetsLoaded = (year: number) => year >= CYCLE.from && year <= CYCLE.to;
+
+/** Four-year cycles aligned to 2024-2027 (2016-19, 2020-23, 2024-27, 2028-31) and eight-year spans of two cycles. */
+export const cycleStart = (year: number) => CYCLE.from + Math.floor((year - CYCLE.from) / 4) * 4;
+export const spanStart = (year: number) => FIRST_YEAR + Math.floor((year - FIRST_YEAR) / 8) * 8;
+export const range = (from: number, n: number) => Array.from({ length: n }, (_, i) => from + i);
+export const yearsLabel = (from: number, n: number) => `${from}–${from + n - 1}`;
 
 export type TabKey = 'overview' | 'claims' | 'annual' | 'evres';
+/** Evaluation results is not in the tab bar; ?tab=evres still opens it. */
 export const TABS: [TabKey, string][] = [
   ['overview', 'Overview'],
-  ['claims', 'File claims'],
+  ['claims', 'Quarterly claims'],
   ['annual', 'Annual report'],
-  ['evres', 'Evaluation results'],
 ];
+export const ALL_TABS: TabKey[] = ['overview', 'claims', 'annual', 'evres'];
 
 export type JobState = 'done' | 'held' | 'late' | 'todo';
 export type Job = {

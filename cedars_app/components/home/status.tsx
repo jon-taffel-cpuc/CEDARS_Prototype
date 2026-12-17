@@ -2,16 +2,18 @@
 
 import { useEvalSummary } from '@/components/eval/api';
 import { Card, Failed, Loading } from '@/components/home/controls';
+import { NAV } from '@/components/shell/nav-items';
 import { CLAIM_CALENDAR, usd } from '@/lib/cedars-meta';
 import { formatDate } from '@/lib/format';
 import { useMeta, type Meta } from '@/lib/use-meta';
+import { ClipboardList, Database, FileSpreadsheet, MessageSquareText, Network, Play, Upload, type LucideIcon } from 'lucide-react';
 import Link from 'next/link';
 
-type Dot = { d: string; label: string; sub: string; state: 'done' | 'held' | 'late' | 'todo' };
+export type Dot = { d: string; label: string; sub: string; state: 'done' | 'held' | 'late' | 'todo' };
 
-const iso = (d: Date) => d.toISOString().slice(0, 10);
+export const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-function lanes(meta: Meta, today: string, t0: string, t1: string) {
+export function lanes(meta: Meta, today: string, t0: string, t1: string) {
   const loaded = new Set(meta.years.flatMap((y) => y.quarters));
   const held = new Set(meta.batches.filter((b) => b.status === 'HELD').flatMap((b) => b.quarters));
   const inWin = (d: string) => d >= t0 && d <= t1;
@@ -41,7 +43,7 @@ function lanes(meta: Meta, today: string, t0: string, t1: string) {
   ];
 }
 
-const STATE_TEXT = { done: 'Loaded', held: 'Waiting to load', late: 'Not in the uploads yet', todo: 'Due' } as const;
+export const STATE_TEXT = { done: 'Loaded', held: 'Waiting to load', late: 'Not in the uploads yet', todo: 'Due' } as const;
 
 const QUARTER_TICK: Record<number, string> = { 4: 'Apr', 7: 'Jul', 10: 'Oct' };
 
@@ -160,12 +162,15 @@ const Arrow = () => (
   </svg>
 );
 
-function HomeButton({ href, title, sub }: { href: string; title: string; sub: string }) {
+function HomeButton({ href, title, sub, icon: Icon }: { href: string; title: string; sub: string; icon: LucideIcon }) {
   return (
     <Link
       href={href}
-      className="grid grid-cols-[1fr_auto] items-center gap-3 rounded-xl border bg-background p-3.5 text-heading no-underline hover:border-heading hover:bg-zone"
+      className="grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-xl border bg-background p-3.5 text-heading no-underline hover:border-heading hover:bg-zone"
     >
+      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-zone">
+        <Icon className="h-[18px] w-[18px]" aria-hidden="true" />
+      </span>
       <span className="min-w-0">
         <b className="block text-base">{title}</b>
         <small className="mt-0.5 block break-words text-[13px] text-muted-foreground">{sub}</small>
@@ -178,7 +183,10 @@ function HomeButton({ href, title, sub }: { href: string; title: string; sub: st
 function TileHead({ href, children }: { href: string; children: React.ReactNode }) {
   return (
     <Link href={href} className="mb-2.5 flex items-center justify-between text-heading no-underline hover:underline">
-      <h2 className="text-[22px] font-bold">{children}</h2>
+      <h2 className="flex items-center gap-2 text-[22px] font-bold">
+        {NAV.find((n) => n.href === href.split(/[?#]/)[0])?.icon}
+        {children}
+      </h2>
       <Arrow />
     </Link>
   );
@@ -225,12 +233,14 @@ function EvalTile() {
       <div className="grid gap-2.5">
         <HomeButton
           href="/evaluation?tab=proj"
+          icon={ClipboardList}
           title="Review evaluation studies"
           sub={data ? `${data.studies.toLocaleString('en-US')} studies · ${data.active} active` : 'Loading…'}
         />
         {data && (
           <HomeButton
             href={first ? `/evaluation?tab=proj&study=${first.studyId}&d=${first.deliverableId}` : '/evaluation?tab=proj'}
+            icon={MessageSquareText}
             title={data.open.length ? `${data.open.length} open for comment` : 'Nothing open for comment'}
             sub={first ? `${first.kind}: ${first.studyName}, closes ${formatDate(first.close)}` : 'Deliverables appear here while their comment period runs'}
           />
@@ -249,8 +259,8 @@ export function HomeTiles() {
       <Card>
         <TileHead href="/cet">CET</TileHead>
         <div className="grid gap-2.5">
-          <HomeButton href="/cet" title="Run the CET" sub="On your own data or a sample, in the sandbox" />
-          <HomeButton href="/cet#hood" title="Explore the data model and logic" sub="Tables, keys and the ETL from filing to results" />
+          <HomeButton href="/cet" icon={Play} title="Run the CET" sub="On your own data or a sample, in the sandbox" />
+          <HomeButton href="/cet#hood" icon={Network} title="Explore the data model and logic" sub="Tables, keys and the ETL from filing to results" />
         </div>
       </Card>
       <Card>
@@ -258,16 +268,19 @@ export function HomeTiles() {
         <div className="grid gap-2.5">
           <HomeButton
             href="/data"
+            icon={Database}
             title="Explore claims data"
             sub={data ? `${data.build.claims.toLocaleString('en-US')} claims · through ${data.build.thru}` : 'Loading…'}
           />
           <HomeButton
             href="/data"
+            icon={FileSpreadsheet}
             title="Explore program filing data"
             sub={data ? `${data.budget.values.toLocaleString('en-US')} budget values from ${data.budget.filesUsed} filings` : 'Loading…'}
           />
           <HomeButton
             href="/data"
+            icon={Upload}
             title="Load the next batch"
             sub={
               held.length

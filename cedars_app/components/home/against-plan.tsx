@@ -57,9 +57,9 @@ export function AgainstPlan({ year, pa }: { year: string; pa: string }) {
 
   return (
     <Card className="mb-4">
-      <div className="mb-1.5 flex flex-wrap items-end justify-between gap-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-[22px] font-bold">Against plan</h2>
-        <Sel id="hBar" label="Bars" value={bar} options={BAR_DIMS} onChange={setBar} />
+        <Sel id="hBar" label="Bars" inline value={bar} options={BAR_DIMS} onChange={setBar} />
       </div>
       {error ? (
         <Failed error={error} />
@@ -71,14 +71,14 @@ export function AgainstPlan({ year, pa }: { year: string; pa: string }) {
       ) : (
         <div className={`grid gap-x-8 gap-y-6 lg:grid-cols-2 ${isFetching ? 'opacity-70' : ''}`}>
           <div className="min-w-0">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-lg font-semibold">TSB vs target</h3>
               <Sel id="hStk" label="Stack" inline value={data.stk} options={data.tsbStacks} onChange={setStk} />
             </div>
             {side(data.tsb, 'target', 'target')}
           </div>
           <div className="min-w-0">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-lg font-semibold">Spending vs budget</h3>
               <Sel id="hStk2" label="Stack" inline value={data.stk2} options={data.spendStacks} onChange={setStk2} />
             </div>

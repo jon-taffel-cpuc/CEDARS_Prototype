@@ -11,7 +11,7 @@ compute_resource: SERVERLESS
 
 # Display metadata.
 label: 'CEDARS Rebuilt'
-description: 'Proof of concept of the California Energy Data and Reporting System on real CEDARS claims (PY2024–2026) and budget filings'
+description: 'Proof of concept of the California Energy Data and Reporting System on real CEDARS claims (PY2016–2026) and budget filings'
 icon: public/icon.svg
 
 # Serverless only: the path Snowflake checks to decide whether a new version is

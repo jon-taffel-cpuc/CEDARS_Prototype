@@ -2,7 +2,7 @@
 
 /**
  * Overview of a program year: spark cards (TSB and spending by program, TRC
- * and PAC by quarter), progress against plan, the budgets table, measure mix
+ * and PAC by year), progress against plan, the budgets table, measure mix
  * and sites served, and, for one program, its claims.
  *
  * Plan basis:
@@ -20,6 +20,9 @@ import type { ViewProps } from '@/components/programs/programs-view';
 import { orderFor, paShort, ratio, usd } from '@/lib/cedars-meta';
 import { cyclePace, yearPace } from '@/lib/programs-calendar';
 import type { PaPlan, ProgramRow } from '@/lib/programs-types';
+import { download } from '@/components/bp/api';
+import { toCsv } from '@/lib/eval';
+import { Download } from 'lucide-react';
 import { useState } from 'react';
 
 const GRPS = ['Sector', 'Segment', 'PA'] as const;
@@ -39,7 +42,7 @@ const groupOf = (p: ProgramRow, g: Grp) => (g === 'PA' ? paShort(p.pa) : normLab
 const MAX_GROUPS = 7;
 
 export function OverviewTab(
-  props: ViewProps & { plan: PaPlan[]; quartersLoaded: Record<number, number>; loading: boolean },
+  props: ViewProps & { plan: PaPlan[]; quartersLoaded: Record<number, number>; loading: boolean; budgets: boolean },
 ) {
   const { v, programs, program, loading } = props;
   const inView = program ? [program] : programs;
@@ -58,7 +61,7 @@ export function OverviewTab(
         <Meters {...props} />
       </Card>
       <Card className="mt-4">
-        <BudgetsTable {...props} />
+        <BudgetsTable {...props} budgets={props.budgets} />
       </Card>
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <MeasureMix year={String(v.year)} pa={program ? program.pa : v.pa} prg={program?.id} />
@@ -97,14 +100,15 @@ function SparkRow({ v, set, programs, program }: ViewProps) {
     return {
       total,
       el: items.length ? (
-        <div className="spark" style={items.length > 60 ? { gap: 0 } : undefined}>
-          {items.map(({ p, v: x, g }) => {
+        <div className="spark">
+          {items.map(({ p, v: x, g }, i) => {
             const on = program?.id === p.id && program.pa === p.pa;
+            const gb = i > 0 && items[i - 1].g !== g;
             return (
               <button
                 key={`${p.pa}|${p.id}`}
                 type="button"
-                className={`sg ${on ? 'on' : program ? 'dim' : ''}`}
+                className={`sg ${gb ? 'gb' : ''} ${on ? 'on' : program ? 'dim' : ''}`}
                 style={{ flexGrow: x, '--c': color(g) } as React.CSSProperties}
                 title={`${progLabel(p, 'All')}\n${g}\n${word}: ${usd(x)}`}
                 aria-label={`${progLabel(p, 'All')}, ${usd(x)}`}
@@ -158,22 +162,21 @@ function SparkRow({ v, set, programs, program }: ViewProps) {
 
 function TrendCard({ pa, prg, year }: { pa: string; prg?: string; year: number }) {
   const { data } = useTrend(pa, prg);
+  // One point per program year.
   const P = (data?.points ?? []).filter((p) => p.trc !== null || p.pac !== null);
-  const yr = P.filter((p) => p.q.startsWith(String(year)));
-  const sum = (k: 'trc' | 'pac') => (yr.length ? yr[yr.length - 1][k] : null);
+  const cur = P.find((p) => p.q === String(year)) ?? null;
   const W = 320, H = 56, pd = 6;
   const vs = P.flatMap((p) => [p.trc, p.pac]).filter((x): x is number => x !== null && Number.isFinite(x));
   const lo = Math.min(0.5, ...vs), hi = Math.max(1.5, ...vs);
   const x = (i: number) => pd + (P.length < 2 ? (W - 2 * pd) / 2 : (i * (W - 2 * pd)) / (P.length - 1));
   const y = (val: number) => H - pd - ((val - lo) / (hi - lo)) * (H - 2 * pd);
-  const idx = P.map((p, i) => (p.q.startsWith(String(year)) ? i : -1)).filter((i) => i >= 0);
-  const qLab = (q: string) => q.replace(/(\d{4})(Q\d)/, '$2 $1');
+  const ci = P.findIndex((p) => p.q === String(year));
   const line = (k: 'trc' | 'pac', c: string) => {
     const pts = P.map((p, i) => (p[k] === null ? null : `${x(i)},${y(p[k]!)}`)).filter(Boolean).join(' ');
     return (
       <g>
-        <polyline points={pts} fill="none" stroke={c} strokeWidth="2" strokeDasharray="1 4" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-        {P.map((p, i) => (p[k] === null ? null : <circle key={i} cx={x(i)} cy={y(p[k]!)} r="3.2" fill={c} stroke="var(--background)" strokeWidth="1.5" />))}
+        <polyline points={pts} fill="none" stroke={c} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+        {P.map((p, i) => (p[k] === null ? null : <circle key={i} cx={x(i)} cy={y(p[k]!)} r={i === ci ? 4 : 2.6} fill={c} stroke="var(--background)" strokeWidth="1.5" />))}
       </g>
     );
   };
@@ -185,27 +188,25 @@ function TrendCard({ pa, prg, year }: { pa: string; prg?: string; year: number }
           TRC <i className="lk-pac" />
           PAC
         </span>
-        {yr.length > 0 && (
-          <span className="whitespace-nowrap" title={`Latest quarter in PY${year}: TRC ${ratio(sum('trc'))}, PAC ${ratio(sum('pac'))}`}>
-            {qLab(yr[yr.length - 1].q)} <b className={(sum('trc') ?? 1) < 1 ? 'text-[var(--hot)]' : ''}>{ratio(sum('trc'))}</b> · <b>{ratio(sum('pac'))}</b>
+        {cur && (
+          <span className="whitespace-nowrap" title={`PY${year}: TRC ${ratio(cur.trc)}, PAC ${ratio(cur.pac)}`}>
+            PY{year} <b className={(cur.trc ?? 1) < 1 ? 'text-[var(--hot)]' : ''}>{ratio(cur.trc)}</b> · <b>{ratio(cur.pac)}</b>
           </span>
         )}
       </div>
       {P.length ? (
         <div className="spln">
-          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="TRC and PAC by quarter">
-            <title>{P.map((p) => `${qLab(p.q)}: TRC ${ratio(p.trc)}, PAC ${ratio(p.pac)}`).join('\n')}</title>
-            {idx.length > 0 && (
-              <rect x={x(idx[0]) - 4} y="0" width={x(idx[idx.length - 1]) - x(idx[0]) + 8} height={H} rx="4" fill="var(--gold)" opacity=".16" />
-            )}
+          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="TRC and PAC by program year">
+            <title>{P.map((p) => `PY${p.q}: TRC ${ratio(p.trc)}, PAC ${ratio(p.pac)}`).join('\n')}</title>
+            {ci >= 0 && <rect x={x(ci) - 5} y="0" width="10" height={H} rx="4" fill="var(--gold)" opacity=".2" />}
             <line x1="0" x2={W} y1={y(1)} y2={y(1)} stroke="var(--muted-foreground)" strokeWidth="1" strokeDasharray="4 3" vectorEffect="non-scaling-stroke" />
             {line('pac', 'var(--teal)')}
             {line('trc', 'var(--pnav)')}
           </svg>
           <div className="spax">
-            <span>{qLab(P[0].q)}</span>
+            <span>{P[0].q}</span>
             <span>1.0 = break even</span>
-            <span>{qLab(P[P.length - 1].q)}</span>
+            <span>{P[P.length - 1].q}</span>
           </div>
         </div>
       ) : (
@@ -326,33 +327,94 @@ const MBar = ({ v, t }: { v: number; t: number | null }) =>
     <span className="text-muted-foreground">–</span>
   );
 
-function BudgetsTable({ v, set, programs, program }: ViewProps) {
+type SortKey = 'program' | 'py' | 'cycle' | 'spent' | 'cycleSpent' | 'tsb' | 'trc' | 'claims';
+const SORTS: Record<SortKey, (p: ProgramRow) => number | string> = {
+  program: (p) => `${paShort(p.pa)} ${p.name}`.toLowerCase(),
+  py: (p) => p.pyBudget ?? -Infinity,
+  cycle: (p) => p.cycleBudget ?? -Infinity,
+  spent: (p) => p.spend,
+  cycleSpent: (p) => (p.cycleBudget ? p.cycleSpend / p.cycleBudget : -Infinity),
+  tsb: (p) => p.tsb,
+  trc: (p) => (p.claims && p.trc !== null ? p.trc : -Infinity),
+  claims: (p) => p.claims,
+};
+
+function BudgetsTable({ v, set, programs, program, budgets }: ViewProps & { budgets: boolean }) {
   const [all, setAll] = useState(false);
-  const rows = program ? [program] : programs;
+  const [sort, setSort] = useState<{ k: SortKey; desc: boolean } | null>(null);
+  const base = program ? [program] : programs;
+  const rows = sort
+    ? [...base].sort((a, b) => {
+        const x = SORTS[sort.k](a), y = SORTS[sort.k](b);
+        const c = typeof x === 'string' ? x.localeCompare(y as string) : (x as number) - (y as number);
+        return sort.desc ? -c : c;
+      })
+    : base;
   const shown = all ? rows : rows.slice(0, 25);
   const anyPy = rows.some((p) => p.pyBudget !== null);
   const tot = (f: (p: ProgramRow) => number) => rows.reduce((a, p) => a + f(p), 0);
+  const none = <span className="text-muted-foreground">{budgets ? '–' : 'none loaded'}</span>;
+  const cyc = `Spent 2024–${String(Math.min(v.year, 2027)).slice(2)} of cycle`;
   if (!rows.length) return <Empty>No programs for this selection.</Empty>;
+  const Th = ({ k, children, n = true }: { k: SortKey; children: React.ReactNode; n?: boolean }) => {
+    const on = sort?.k === k;
+    return (
+      <th className={n ? 'n' : ''} aria-sort={on ? (sort!.desc ? 'descending' : 'ascending') : 'none'}>
+        <button
+          type="button"
+          className={`thsort ${on ? 'on' : ''}`}
+          onClick={() => setSort(on ? (sort!.desc ? { k, desc: false } : null) : { k, desc: k !== 'program' })}
+          title="Sort"
+        >
+          {children}
+          <span aria-hidden="true">{on ? (sort!.desc ? '▼' : '▲') : '↕'}</span>
+        </button>
+      </th>
+    );
+  };
+  const csv = () =>
+    download(
+      `budgets_and_spending_PY${v.year}${v.pa === 'All' ? '' : `_${v.pa}`}.csv`,
+      toCsv(
+        ['PA', 'Program ID', 'Program', 'Sector', 'Segment', `PY${v.year} budget`, '2024-27 budget', `Spent PY${v.year}`, cyc, 'Share of cycle budget spent', 'TSB', 'TRC', 'Claims'],
+        rows.map((p) => [
+          p.pa, p.id, p.name, p.sector, p.segment,
+          p.pyBudget?.toFixed(2) ?? (budgets ? '' : 'none loaded'),
+          p.cycleBudget?.toFixed(2) ?? (budgets ? '' : 'none loaded'),
+          p.spend.toFixed(2), p.cycleSpend.toFixed(2),
+          p.cycleBudget ? (p.cycleSpend / p.cycleBudget).toFixed(4) : '',
+          p.tsb.toFixed(2), p.trc?.toFixed(3) ?? '', p.claims,
+        ]),
+      ),
+    );
   return (
     <>
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-[22px] font-bold">Budgets and spending</h2>
-        <span className="text-[13px] text-muted-foreground">
-          {anyPy ? 'PY budgets are filed for six PAs (tab 4.1); ' : ''}the IOUs and other PAs file program budgets per 2024–2027 cycle.
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-[13px] text-muted-foreground">
+            {!budgets
+              ? `No program budgets are loaded for PY${v.year} (budgets are loaded for 2024–2027 only).`
+              : `${anyPy ? 'PY budgets are filed for six PAs (tab 4.1); ' : ''}the IOUs and other PAs file program budgets per 2024–2027 cycle.`}
+          </span>
+          <button type="button" className="dlbtn" onClick={csv}>
+            <Download size={15} aria-hidden="true" />
+            Download
+          </button>
+        </div>
       </div>
       <div className="overflow-x-auto">
         <table className="ptab">
           <thead>
             <tr>
-              <th>Program</th>
-              <th className="n">PY{v.year} budget</th>
-              <th className="n">2024–27 budget</th>
-              <th className="n">Spent PY{v.year}</th>
-              <th className="n">Spent 2024–{String(Math.min(v.year, 2027)).slice(2)} of cycle</th>
-              <th className="n">TSB</th>
-              <th className="n">TRC</th>
-              <th className="n">Claims</th>
+              <Th k="program" n={false}>Program</Th>
+              <Th k="py">PY{v.year} budget</Th>
+              <Th k="cycle">2024–27 budget</Th>
+              <Th k="spent">Spent PY{v.year}</Th>
+              <Th k="cycleSpent">{cyc}</Th>
+              <Th k="tsb">TSB</Th>
+              <Th k="trc">TRC</Th>
+              <Th k="claims">Claims</Th>
             </tr>
           </thead>
           <tbody>
@@ -371,12 +433,10 @@ function BudgetsTable({ v, set, programs, program }: ViewProps) {
                     <div className="font-semibold">{progLabel(p, v.pa)}</div>
                     <div className="font-mono text-[12px] text-muted-foreground">{p.id}</div>
                   </td>
-                  <td className="n">{p.pyBudget !== null ? usd(p.pyBudget) : <span className="text-muted-foreground">–</span>}</td>
-                  <td className="n">{p.cycleBudget !== null ? usd(p.cycleBudget) : <span className="text-muted-foreground">–</span>}</td>
+                  <td className="n">{p.pyBudget !== null ? usd(p.pyBudget) : none}</td>
+                  <td className="n">{p.cycleBudget !== null ? usd(p.cycleBudget) : none}</td>
                   <td className="n">{p.claims ? usd(p.spend) : '–'}</td>
-                  <td className="n">
-                    <MBar v={p.cycleSpend} t={p.cycleBudget} />
-                  </td>
+                  <td className="n">{budgets ? <MBar v={p.cycleSpend} t={p.cycleBudget} /> : none}</td>
                   <td className="n">{p.claims ? usd(p.tsb) : '–'}</td>
                   <td className={`n ${p.claims && p.trc !== null && p.trc < 1 ? 'hot' : ''}`}>{p.claims ? ratio(p.trc) : '–'}</td>
                   <td className="n">{p.claims.toLocaleString('en-US')}</td>
@@ -388,11 +448,11 @@ function BudgetsTable({ v, set, programs, program }: ViewProps) {
             <tfoot>
               <tr>
                 <td>All {rows.length.toLocaleString('en-US')} programs</td>
-                <td className="n">{anyPy ? usd(tot((p) => p.pyBudget ?? 0)) : '–'}</td>
-                <td className="n">{usd(tot((p) => p.cycleBudget ?? 0))}</td>
+                <td className="n">{anyPy ? usd(tot((p) => p.pyBudget ?? 0)) : none}</td>
+                <td className="n">{budgets ? usd(tot((p) => p.cycleBudget ?? 0)) : none}</td>
                 <td className="n">{usd(tot((p) => p.spend))}</td>
                 <td className="n">
-                  <MBar v={tot((p) => (p.cycleBudget ? p.cycleSpend : 0))} t={tot((p) => p.cycleBudget ?? 0) || null} />
+                  {budgets ? <MBar v={tot((p) => (p.cycleBudget ? p.cycleSpend : 0))} t={tot((p) => p.cycleBudget ?? 0) || null} /> : none}
                 </td>
                 <td className="n">{usd(tot((p) => p.tsb))}</td>
                 <td className="n">{ratio(tot((p) => p.trcCost) ? tot((p) => p.benefits) / tot((p) => p.trcCost) : null)}</td>
@@ -410,4 +470,3 @@ function BudgetsTable({ v, set, programs, program }: ViewProps) {
     </>
   );
 }
-

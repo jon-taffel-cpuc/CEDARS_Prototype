@@ -160,8 +160,23 @@ export function Legend({ keys }: { keys: string[] }) {
   );
 }
 
-/** Quarterly ratio line with a dashed reference (1.0 for TRC). */
-export function SparkLine({ xs, vs, refLine, name }: { xs: string[]; vs: (number | null)[]; refLine?: number; name: string }) {
+/**
+ * Line over time with an optional dashed reference (1.0 for TRC). `mark` rings
+ * one point (default: the last); points in `hollow` (partial years) draw open.
+ */
+export function SparkLine({
+  xs, vs, refLine, name, by = 'quarter', mark, hollow = [], area = false, fmt = (v: number) => v.toFixed(2),
+}: {
+  xs: string[];
+  vs: (number | null)[];
+  refLine?: number;
+  name: string;
+  by?: 'quarter' | 'year';
+  mark?: number;
+  hollow?: number[];
+  area?: boolean;
+  fmt?: (v: number) => string;
+}) {
   const W = 160, H = 40, PAD = 4;
   const ok = vs.filter((v): v is number => v !== null && Number.isFinite(v));
   if (ok.length < 2) return null;
@@ -183,21 +198,48 @@ export function SparkLine({ xs, vs, refLine, name }: { xs: string[]; vs: (number
     d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
     pen = true;
   });
-  const last = vs.map((v, i) => (v !== null && Number.isFinite(v) ? i : -1)).filter((i) => i >= 0).pop()!;
+  const valid = vs.map((v, i) => (v !== null && Number.isFinite(v) ? i : -1)).filter((i) => i >= 0);
+  const last = valid.at(-1)!;
+  const dot = mark !== undefined && valid.includes(mark) ? mark : last;
+  // Area under the line, one closed shape per unbroken run.
+  const fill = area
+    ? d
+        .split('M')
+        .filter(Boolean)
+        .map((seg) => {
+          const pts = seg.split('L');
+          const x0 = pts[0].split(',')[0];
+          const x1 = pts.at(-1)!.split(',')[0];
+          return `M${seg}L${x1},${H}L${x0},${H}Z`;
+        })
+        .join('')
+    : '';
   return (
     <svg
       viewBox={`0 0 ${W} ${H}`}
       preserveAspectRatio="none"
       role="img"
-      aria-label={`${name} by quarter, ${xs[0]} to ${xs[xs.length - 1]}`}
+      aria-label={`${name} by ${by}, ${xs[0]} to ${xs[xs.length - 1]}`}
       className="block h-full w-full overflow-visible"
     >
-      <title>{xs.map((q, i) => `${q}: ${vs[i] === null ? 'n/a' : vs[i]!.toFixed(2)}`).join('\n')}</title>
+      <title>{xs.map((q, i) => `${q}: ${vs[i] === null ? 'n/a' : fmt(vs[i]!)}${hollow.includes(i) ? ' (partial year)' : ''}`).join('\n')}</title>
+      {fill && <path d={fill} fill="var(--chart-1)" opacity=".12" />}
       {refLine !== undefined && (
         <line x1={PAD} x2={W - PAD} y1={y(refLine)} y2={y(refLine)} stroke="var(--foreground)" strokeDasharray="3 3" opacity=".45" vectorEffect="non-scaling-stroke" />
       )}
       <path d={d} fill="none" stroke="var(--chart-1)" strokeWidth="2" vectorEffect="non-scaling-stroke" />
-      <circle cx={x(last)} cy={y(vs[last]!)} r="2.5" fill="var(--chart-1)" />
+      {/* Dots as zero-length round-capped lines: they stay round however the SVG stretches. */}
+      {[...hollow.filter((i) => valid.includes(i) && i !== dot), dot].map((i) => {
+        const open = hollow.includes(i);
+        const r = i === dot && mark !== undefined ? 8 : 6;
+        const at = { x1: x(i), x2: x(i), y1: y(vs[i]!), y2: y(vs[i]!), strokeLinecap: 'round' as const, vectorEffect: 'non-scaling-stroke' };
+        return (
+          <g key={i}>
+            <line {...at} stroke="var(--chart-1)" strokeWidth={r} />
+            {open && <line {...at} stroke="var(--background)" strokeWidth={r - 3.5} />}
+          </g>
+        );
+      })}
     </svg>
   );
 }

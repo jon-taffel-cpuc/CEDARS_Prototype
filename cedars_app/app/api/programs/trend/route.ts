@@ -1,5 +1,5 @@
 /**
- * TRC and PAC by claim quarter, every loaded year, for the programs in view.
+ * TRC and PAC by program year, every loaded year, for the programs in view.
  *
  * GET /api/programs/trend?pa=All|<PA>&prg=<program id>
  */
@@ -13,7 +13,7 @@ export async function GET(req: Request) {
     const f = { ...readFilters(req), year: 'All' };
     const w = whereFor(f);
     const r = await rows(
-      `SELECT QUARTER AS Q, SUM(CE_BENEFITS) / NULLIF(SUM(TRC_COST), 0) AS TRC,
+      `SELECT TO_VARCHAR(PROGRAM_YEAR) AS Q, SUM(CE_BENEFITS) / NULLIF(SUM(TRC_COST), 0) AS TRC,
               SUM(CE_BENEFITS) / NULLIF(SUM(PAC_COST), 0) AS PAC
          FROM ${T.cube} WHERE ${w.sql} GROUP BY 1 ORDER BY 1`,
       w.binds,

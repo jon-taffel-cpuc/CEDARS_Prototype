@@ -41,6 +41,8 @@ export type ProgramList = {
   programs: ProgramRow[];
   plan: PaPlan[];
   quartersLoaded: Record<number, number>;
+  /** False outside 2024-2027: no program budgets are loaded for the year. */
+  budgetsLoaded: boolean;
 };
 
 export type TrendPoint = { q: string; trc: number | null; pac: number | null };

@@ -96,6 +96,16 @@ export const NAV: NavItem[] = [
       </I>
     ),
   },
+  {
+    href: '/developers',
+    label: 'API',
+    icon: (
+      <I>
+        <path d="M8 6l-5 6 5 6M16 6l5 6-5 6" />
+        <path d="M13.5 4.5l-3 15" strokeWidth="1.7" />
+      </I>
+    ),
+  },
 ];
 
 export const NAV_AI: NavItem = {

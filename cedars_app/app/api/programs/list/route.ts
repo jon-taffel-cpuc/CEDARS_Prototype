@@ -11,7 +11,7 @@
  * Programs with a budget but no claims this year are listed too.
  */
 
-import { CYCLE } from '@/lib/programs-calendar';
+import { budgetsLoaded, CYCLE } from '@/lib/programs-calendar';
 import { errorResponse, n, nOrNull, quartersLoaded, readFilters, rows, T } from '@/lib/cedars';
 import type { ProgramRow } from '@/lib/programs-types';
 
@@ -59,6 +59,9 @@ export async function GET(req: Request) {
     ]);
 
     const key = (r: Record<string, unknown>) => `${r.PA}|${r.PROGRAM_ID}`;
+    // 2024-2027 program budgets apply to that cycle only; other years have none loaded.
+    const inCycle = budgetsLoaded(year);
+    if (!inCycle) budgets.length = 0;
     const cycSpend = new Map(cyc.map((r) => [key(r), { spend: n(r.SPEND), tsb: n(r.TSB) }]));
     const bud = new Map(budgets.map((r) => [key(r), r]));
     const pyb = new Map(py.map((r) => [key(r), r]));
@@ -99,7 +102,7 @@ export async function GET(req: Request) {
     // Budgeted programs with nothing claimed this year still belong on the list.
     for (const [k, b] of bud) {
       if (out.has(k) || !n(b.CYCLE_BUDGET)) continue;
-      if (pyb.has(k) || year <= CYCLE.to) out.set(k, make(k, String(b.PA), String(b.PROGRAM_ID), String(b.PROGRAM_NAME ?? b.PROGRAM_ID), b.SECTOR, b.SEGMENT));
+      if (pyb.has(k) || inCycle) out.set(k, make(k, String(b.PA), String(b.PROGRAM_ID), String(b.PROGRAM_NAME ?? b.PROGRAM_ID), b.SECTOR, b.SEGMENT));
     }
     for (const [k, p] of pyb) if (!out.has(k) && n(p.BUDGET)) out.set(k, make(k, String(p.PA), String(p.PROGRAM_ID), String(p.PROGRAM_NAME ?? p.PROGRAM_ID), null, null));
 
@@ -109,6 +112,7 @@ export async function GET(req: Request) {
       programs,
       plan: plan.map((r) => ({ pa: String(r.PA), budget: nOrNull(r.BUDGET), vintage: r.BUDGET_VINTAGE ?? null, goal: nOrNull(r.TSB_GOAL) })),
       quartersLoaded: loaded,
+      budgetsLoaded: inCycle,
     });
   } catch (e) {
     return errorResponse('programs list route', e);

@@ -1199,6 +1199,118 @@
   gap: 6px;
   padding-top: 12px;
 }
+/* calendar-style zoom: years -> four-year cycles -> eight-year spans */
+.pycal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pynav {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+}
+.pynav:disabled {
+  opacity: 0.35;
+}
+.pyzoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--heading);
+}
+.pyzoom:not(:disabled):hover {
+  background: var(--zone);
+}
+.pyblk {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(150px, 1fr));
+  gap: 8px;
+  padding-top: 12px;
+}
+.pyb {
+  display: grid;
+  gap: 3px;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--background);
+}
+.pyb:hover {
+  border-color: var(--pnav);
+}
+.pyb.on {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--gold) 40%, transparent);
+}
+.pyb b {
+  font-size: 17px;
+}
+.pyb small {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.pybq {
+  display: flex;
+  gap: 3px;
+  margin-top: 4px;
+}
+.pybq i {
+  flex: 1 1 0;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--pnav);
+}
+.pybq i.cur {
+  background: var(--gold);
+  opacity: 1 !important;
+}
+
+/* Programs view tabs */
+.pvt {
+  display: flex;
+  gap: 4px;
+  margin: 14px 0 16px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.pvt button {
+  margin-bottom: -1px;
+  padding: 10px 16px 9px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: none;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.pvt button.on {
+  color: var(--heading);
+  border-bottom-color: var(--gold);
+}
+.pvt button:not(.on):not([aria-disabled='true']):hover {
+  border-bottom-color: var(--border);
+  color: var(--foreground);
+}
+.pvt button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
 
 /* job timeline as the tab bar */
 .ptw {
@@ -1377,7 +1489,7 @@
 .spark {
   flex: 1 1 0;
   display: flex;
-  gap: 1px;
+  gap: 0;
   height: 26px;
   min-width: 0;
   border-radius: 6px;
@@ -1391,6 +1503,14 @@
   border: 0;
   border-radius: 0;
   background: var(--c);
+  /* hairline between programs; a wider notch where the color group changes */
+  box-shadow: inset -1px 0 0 color-mix(in oklab, var(--background) 55%, transparent);
+}
+.sg.gb {
+  margin-left: 3px;
+}
+.sg:last-child {
+  box-shadow: none;
 }
 .sg:hover {
   filter: brightness(1.12);
@@ -1398,7 +1518,8 @@
 .sg.dim {
   opacity: 0.3;
 }
-.sg.on {
+.sg.on,
+.sg.on:last-child {
   box-shadow: inset 0 0 0 2px var(--foreground);
 }
 .spt {
@@ -2619,4 +2740,43 @@ td.diff-chg {
   display: block;
   height: 100%;
   background: var(--chart-1);
+}
+
+/* sortable table headers and download button */
+.thsort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  white-space: nowrap;
+}
+th.n .thsort {
+  justify-content: flex-end;
+}
+.thsort span {
+  font-size: 10px;
+  opacity: 0.4;
+}
+.thsort.on span,
+.thsort:hover span {
+  opacity: 1;
+}
+.dlbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+  font-size: 14px;
+  font-weight: 600;
+}
+.dlbtn:hover {
+  background: var(--zone);
 }

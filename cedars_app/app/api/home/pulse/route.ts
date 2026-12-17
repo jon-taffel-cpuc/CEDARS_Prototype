@@ -1,5 +1,5 @@
 /**
- * Portfolio Pulse: the KPI strip and the TRC-by-quarter spark.
+ * Portfolio Pulse: the KPI strip and a per-year series behind each KPI's spark.
  *
  * GET /api/home/pulse?year=All|YYYY&pa=All|<PA>
  *
@@ -16,7 +16,9 @@ export async function GET(req: Request) {
   try {
     const f = readFilters(req);
     const w = whereFor(f);
-    const [kpi, byPaYear, plan, trc, loaded] = await Promise.all([
+    // The per-year series runs across every loaded year, whatever year is picked.
+    const wAll = whereFor({ ...f, year: 'All' });
+    const [kpi, byPaYear, plan, series, loaded] = await Promise.all([
       rows(
         `SELECT SUM(TSB) AS TSB_ALL, SUM(IFF(IS_CS, 0, TSB)) AS TSB, SUM(IFF(IS_CS, TSB, 0)) AS TSB_CS,
                 SUM(EXPENDITURE) AS SPEND, SUM(INCENTIVES) AS INCENTIVES,
@@ -36,9 +38,12 @@ export async function GET(req: Request) {
         w.binds,
       ),
       rows(
-        `SELECT QUARTER AS Q, SUM(CE_BENEFITS) / NULLIF(SUM(TRC_COST), 0) AS TRC
-           FROM ${T.cube} WHERE ${w.sql} GROUP BY 1 ORDER BY 1`,
-        w.binds,
+        `SELECT TO_VARCHAR(PROGRAM_YEAR) AS Q, SUM(IFF(IS_CS, 0, TSB)) AS TSB, SUM(EXPENDITURE) AS SPEND,
+                SUM(INCENTIVES) AS INCENTIVES,
+                SUM(CE_BENEFITS) / NULLIF(SUM(TRC_COST), 0) AS TRC, SUM(CE_BENEFITS) / NULLIF(SUM(PAC_COST), 0) AS PAC,
+                HLL_ESTIMATE(HLL_COMBINE(HLL_IMPORT(SITES_HLL))) AS SITES, SUM(N_CLAIMS) AS CLAIMS
+           FROM ${T.cube} WHERE ${wAll.sql} GROUP BY 1 ORDER BY 1`,
+        wAll.binds,
       ),
       quartersLoaded(),
     ]);
@@ -88,7 +93,18 @@ export async function GET(req: Request) {
       target: goal ? { goal, pace: goalPace, tsb: tsbVsGoal } : null,
       budget: budget ? { budget, pace: budgetPace, spend: spendVsBudget, vintages: [...vintages] } : null,
       unbudgeted,
-      trcByQuarter: trc.map((r) => ({ q: String(r.Q), trc: nOrNull(r.TRC) })),
+      // Every KPI by program year (PA filter only), for the sparklines. TSB (before
+      // PY2022) and site IDs (before PY2023) were not reported, so 0 there is a gap.
+      byYear: series.map((r) => ({
+        year: Number(r.Q),
+        tsb: n(r.TSB) || null,
+        spend: n(r.SPEND),
+        incentives: n(r.INCENTIVES),
+        trc: nOrNull(r.TRC),
+        pac: nOrNull(r.PAC),
+        sites: n(r.SITES) || null,
+        claims: n(r.CLAIMS),
+      })),
       quartersLoaded: loaded,
     });
   } catch (e) {

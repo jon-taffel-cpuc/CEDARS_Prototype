@@ -4,6 +4,18 @@ Minimal Next.js app deployed as a Snowflake App. Queries Snowflake using the SAR
 
 > **This README is the build guide for this template.** It is the authoritative, self-contained reference for what the template provides and how to modify its code to implement an application. The `snowflake-apps` skill scaffolds this template and then follows this README. Platform concerns that are the same for every template — generating `snowflake.yml` via `snow app setup`, `snow app deploy`, and post-deploy operations — are driven by the skill, not this file.
 
+## Design brief
+
+The look comes from the prototype (`References/CEDARS Rebuilt prototype.html`): navy, teal and gold on white in the CA-gov style, with a dark mode. The two modules below keep to it.
+
+- **Who and when:** CPUC staff, evaluators and PA analysts checking a number, looking up a claim or filing, or preparing a data request.
+- **The one question:** what is in the data behind this page, and how do I get exactly the rows I need?
+- **Focal element:** Data Explorer's filtered table, with its "N of M rows" count; in AI Chats, the answer thread.
+- **Direction:** a calm, dense working view. Sticky table headers, tabular figures, filter pills, the AI marked by a teal sparkle. No stat-card row, no decorative charts.
+- **Signature detail:** the plain-language AI filter, which turns a sentence into removable filter pills, and the assistant's "How I got this" list of the tools it called.
+- **Next step:** every view is in the URL (table, version, filters, columns, sort, chart), so it can be shared. CSV downloads every column. Agent answers link straight to the same filtered view in Data Explorer.
+- **Trust:** each table names its source and version. Inferred values (study status, comment windows) and placeholders (zTRM) are labelled, and evaluated values are flagged as approximate. Answers say whether the model or the built-in rules produced them.
+
 ---
 
 ## What this template already provides (DO NOT recreate)
