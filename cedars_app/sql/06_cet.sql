@@ -1,0 +1,531 @@
+-- ==========================================================================
+-- 06 -- CEDARS prototype: CET sandbox (ReCET) and Under the hood
+-- ==========================================================================
+-- The CET sandbox prices claims with ReCET, the CET rebuild that EE Ops runs
+-- inside Snowflake (EE Ops deploy/sql/05_cet: EEOPS_BCA_RUN_JOB, reference
+-- library EEOPS_RECET_*). This file adds only what CEDARS needs on top; the
+-- EE Ops objects are read, and the app inserts job rows into EEOPS_BCA_JOB /
+-- _JOB_INPUT (PURPOSE 'cedars_sandbox', NAME 'CEDARS: ...') and CALLs the
+-- procedure, exactly as the EE Ops page does (eeops/recet/jobs.py).
+--
+-- CEDARS_PROTO_CET_CLAIM_INPUT_V   each loaded claim as one ReCET Measure row and
+--                                  its own ProgramCost row (EE Ops 05-15
+--                                  EEOPS_BCA_CLAIM_INPUT_V, over CEDARS_PROTO_RAW_CLAIM)
+-- CEDARS_PROTO_CET_ZTRM            zTRM: a PLACEHOLDER for the eTRM measure lookup,
+--                                  built from the filed claims (median per-unit
+--                                  values, modal shapes). Not eTRM data.
+-- CEDARS_PROTO_CET_PROGRAM_COST_V  ProgramCost (CET fields) per program x year,
+--                                  summed from the claims' WEIGHTED_* costs
+-- CEDARS_PROTO_CET_COST_SHARE_V    typical program-cost shares of incentives by
+--                                  PA x segment (estimates for hypothetical programs)
+-- CEDARS_PROTO_CET_COMBO           avoided-cost combos (OpenBCA
+--                                  avoided_cost_load_shape_combos): first-year $ per
+--                                  annual kWh of each ACC component, for a load
+--                                  shape x territory x zone; built on demand
+-- CEDARS_PROTO_CET_RUN             one row per sandbox run (the ReCET job + how its
+--                                  inputs were made)
+-- CEDARS_PROTO_CET_EXAMPLE         traced example claims for Under the hood
+-- CEDARS_PROTO_CET_RUN_PARAMETERS  ReCET's run parameters (CET E3Settings: discount rates by PA)
+--
+-- CEDARS_PROTO_CET_BUILD_ZTRM() rebuilds the zTRM; CEDARS_PROTO_CET_BUILD_COMBOS
+-- (acc, keys) adds missing combos (keys NULL = every combo the loaded claims use).
+-- ==========================================================================
+
+USE ROLE CPUC_ED_TITLE20_RL;
+USE WAREHOUSE CPUC_ED_TITLE20_S_WH;
+USE SCHEMA CPUC_ED_DB.ENERGY_EFFICIENCY;
+
+-- ---------------------------------------------------------------- claims as ReCET inputs
+-- Same field pairs as EE Ops 05-15 (eeops/recet/catalog.MEASURE_MAP). Every loaded claim
+-- (2024-2026) files IOU_AC_TERRITORY (checked 12/2026: 0 blank), so EE Ops' territory fill
+-- for pre-2023 claims is not needed; an IOU's own claim falls back to its PA.
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_CLAIM_INPUT_V
+  COMMENT = 'CEDARS prototype: each loaded claim as one ReCET Measure row and its own ProgramCost row (EE Ops 05-15 mapping)'
+AS
+SELECT
+  c.BATCH_ID, c.CLAIM_ID, c.YEAR, c.PA, c.PROGRAM_ID, c.PROGRAM_NAME, c.CLAIM_YEAR_QUARTER, c.MEASURE_SECTOR, c.CLIMATE_ZONE,
+  c.USE_CATEGORY, c.DELIVERY_TYPE, c.MEASURE_DESCRIPTION, c.MEASURE_ID, c.MEASURE_ELECTRIC_END_USE_SHAPE, c.TARGET_SECTOR,
+  COALESCE(c.IOU_AC_TERRITORY, IFF(c.PA IN ('PGE', 'SCE', 'SCG', 'SDGE'), c.PA, NULL)) AS IOU_AC_TERRITORY,
+  OBJECT_CONSTRUCT_KEEP_NULL(
+    'CEInputID', c.CLAIM_ID, 'PrgID', c.PROGRAM_ID, 'ClaimYearQuarter', c.CLAIM_YEAR_QUARTER, 'Sector', c.MEASURE_SECTOR,
+    'DeliveryType', c.DELIVERY_TYPE, 'BldgType', c.BUILDING_TYPE, 'AC_Climate_Zone', c.CLIMATE_ZONE,
+    'AC_Gas_Impact_Profile', c.GAS_SAVINGS_PROFILE, 'AC_Gas_Target_Sector', c.GAS_SECTOR,
+    'AC_Elec_Impact_Profile', c.MEASURE_ELECTRIC_END_USE_SHAPE, 'AC_Elec_Target_Sector', c.TARGET_SECTOR,
+    'MeasAppType', c.MEASURE_APPLICATION_TYPE, 'MeasCode', c.MEASURE_CODE, 'MeasDescription', c.MEASURE_DESCRIPTION,
+    'MeasImpactType', c.MEASURE_IMPACT_TYPE, 'FuelID', c.FUEL_ID, 'MeasureID', c.MEASURE_ID, 'TechGroup', c.TECHNOLOGY_GROUP,
+    'TechType', c.TECHNOLOGY_TYPE, 'UseCategory', c.USE_CATEGORY, 'UseSubCategory', c.USE_SUBCATEGORY, 'WaterUse', c.WATER_USE,
+    'PreDesc', c.PRE_EXISTING_TECHNOLOGY_DESCRIPTION, 'StdDesc', c.STANDARD_TECHNOLOGY_DESCRIPTION, 'SourceDesc', c.SOURCE_DESCRIPTION,
+    'Version', c.VERSION, 'NormUnit', c.NORMALIZING_UNIT, 'NumUnits', c.NUMBER_OF_UNITS,
+    'UnitkW1stBaseline', c.UNIT_KW_FIRST_BASELINE, 'UnitkWh1stBaseline', c.UNIT_KWH_FIRST_BASELINE,
+    'UnitTherm1stBaseline', c.UNIT_THERM_FIRST_BASELINE, 'UnitkW2ndBaseline', c.UNIT_KW_SECOND_BASELINE,
+    'UnitkWh2ndBaseline', c.UNIT_KWH_SECOND_BASELINE, 'UnitTherm2ndBaseline', c.UNIT_THERM_SECOND_BASELINE,
+    'UnitkWhIOUWater1stBaseline', COALESCE(c.UNIT_KWH_IOU_WATER_1ST_BASELINE, 0), 'UnitkWhIOUWater2ndBaseline', COALESCE(c.UNIT_KWH_IOU_WATER_2ND_BASELINE, 0),
+    'UnitMeaCost1stBaseline', c.UNIT_GROSS_MEASURE_COST_FIRST_BASELINE, 'UnitMeaCost2ndBaseline', c.UNIT_GROSS_MEASURE_COST_SECOND_BASELINE,
+    'UnitDirectInstallLab', c.UNIT_DIRECT_INSTALL_LABOR, 'UnitDirectInstallMat', c.UNIT_DIRECT_INSTALL_MATERIALS,
+    'UnitEndUserRebate', c.UNIT_END_USER_REBATE, 'UnitIncentiveToOthers', c.UNIT_INCENTIVE_TO_OTHERS,
+    'NTG_ID', c.NTG_ID, 'NTGRkW', c.NTGR_KW, 'NTGRkWh', c.NTGR_KWH, 'NTGRTherm', c.NTGR_THERM, 'NTGRCost', c.NTGR_COST,
+    'EUL_ID', c.EUL_ID, 'EUL_Yrs', c.EUL_YEARS, 'RUL_ID', c.RUL_ID, 'RUL_Yrs', c.RUL_YEARS, 'GSIA_ID', c.GSIA_ID,
+    'RealizationRatekW', c.REALIZATION_RATE_KW, 'RealizationRatekWh', c.REALIZATION_RATE_KWH, 'RealizationRateTherm', c.REALIZATION_RATE_THERM,
+    'InstallationRatekW', c.INSTALLATION_RATE_KW, 'InstallationRatekWh', c.INSTALLATION_RATE_KWH, 'InstallationRateTherm', c.INSTALLATION_RATE_THERM,
+    'Residential_Flag', IFF(LOWER(TO_VARCHAR(c.MEASURE_RESIDENTIAL_FLAG)) IN ('true', '1', 'y', 'yes'), 1, 0),
+    'Upstream_Flag', IFF(LOWER(TO_VARCHAR(c.MEASURE_UPSTREAM_FLAG)) IN ('true', '1', 'y', 'yes'), 1, 0),
+    'IOU_AC_Territory', COALESCE(c.IOU_AC_TERRITORY, IFF(c.PA IN ('PGE', 'SCE', 'SCG', 'SDGE'), c.PA, NULL)),
+    'UnitGasInfraBens', COALESCE(c.UNIT_GAS_INFRA_BENEFITS, 0), 'UnitRefrigCosts', COALESCE(c.UNIT_REFRIGERANT_COSTS, 0),
+    'UnitRefrigBens', COALESCE(c.UNIT_REFRIGERANT_BENEFITS, 0), 'UnitMiscCosts', COALESCE(c.UNIT_MISC_COSTS, 0), 'MiscCostsDesc', c.MISC_COSTS_DESCRIPTION,
+    'UnitMiscBens', COALESCE(c.UNIT_MISC_BENEFITS, 0), 'MiscBensDesc', c.MISC_BENEFITS_DESCRIPTION, 'UnitTaxCredits', COALESCE(c.UNIT_TAX_CREDITS, 0),
+    'RateScheduleElec', c.RATE_SCHEDULE_ELECTRIC, 'RateScheduleGas', c.RATE_SCHEDULE_GAS, 'CombustionType', c.COMBUSTION_TYPE,
+    'MeasInflation', c.MEASURE_INFLATION, 'Comments', c.COMMENTS
+  ) AS MEASURE_ROW,
+  OBJECT_CONSTRUCT_KEEP_NULL(
+    'PrgID', c.PROGRAM_ID, 'PrgYear', c.YEAR, 'ClaimYearQuarter', c.CLAIM_YEAR_QUARTER,
+    'AdminCostsOverheadAndGA', COALESCE(c.WEIGHTED_ADMIN_COSTS_OVERHEAD_AND_GA, 0), 'AdminCostsOther', COALESCE(c.WEIGHTED_ADMIN_COSTS_OTHER, 0),
+    'MarketingOutreach', COALESCE(c.WEIGHTED_MARKETING_OUTREACH, 0),
+    'DIActivity', COALESCE(c.WEIGHTED_DIRECT_INSTALL_ACTIVITY, c.WEIGHTED_DIRECT_IMPLEMENTATION_ACTIVITY, 0),
+    'DIInstallation', COALESCE(c.WEIGHTED_DIRECT_INSTALL_INSTALLATION, c.WEIGHTED_DIRECT_IMPLEMENTATION_INSTALLATION, 0),
+    'DIHardwareAndMaterials', COALESCE(c.WEIGHTED_DIRECT_INSTALL_HARDWARE_AND_MATERIALS, c.WEIGHTED_DIRECT_IMPLEMENTATION_HARDWARE_AND_MATERIALS, 0),
+    'DIRebateAndInspection', COALESCE(c.WEIGHTED_DIRECT_INSTALL_REBATE_AND_INSPECTION, c.WEIGHTED_DIRECT_IMPLEMENTATION_REBATE_AND_INSPECTION, 0),
+    'EMV', COALESCE(c.WEIGHTED_EMV, 0), 'UserInputIncentive', COALESCE(c.WEIGHTED_USER_INPUT_INCENTIVE, 0), 'OnBillFinancing', 0,
+    'CostsRecoveredFromOtherSources', COALESCE(c.WEIGHTED_COSTS_RECOVERED_FROM_OTHER_SOURCES, 0), 'PA', c.PA
+  ) AS PROGRAMCOST_ROW,
+  c.TOTAL_SYSTEM_BENEFIT, c.ELECTRIC_BENEFITS, c.GAS_BENEFITS, c.OTHER_BENEFITS, c.TRC_COST, c.PAC_COST, c.TRC, c.PAC,
+  c.WEIGHTED_PROGRAM_COST, c.FIRST_YEAR_NET_KWH, c.LIFECYCLE_NET_KWH, c.FIRST_YEAR_NET_THERM, c.LIFECYCLE_NET_THERM, c.EXCLUDE_FROM_CE_FLAG
+FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM c;
+
+-- ---------------------------------------------------------------- zTRM (eTRM placeholder)
+-- One row per measure (CLIMATE_ZONE = 'ALL') and per measure x climate zone: the median
+-- per-unit inputs and the most common text fields of the filed claims of that measure.
+-- TEMPLATE_CLAIM_ID is a filed claim on the measure's usual load shape and sector: the
+-- sandbox copies its ReCET Measure row for the fields a user and the zTRM do not set.
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_ZTRM (
+  MEASURE_ID VARCHAR, CLIMATE_ZONE VARCHAR,
+  MEAS_DESCRIPTION VARCHAR, NORM_UNIT VARCHAR, SECTOR VARCHAR, BLDG_TYPE VARCHAR, TARGET_SECTOR VARCHAR, GAS_SECTOR VARCHAR,
+  ELEC_SHAPE VARCHAR, GAS_PROFILE VARCHAR, MEAS_APP_TYPE VARCHAR, FUEL_ID VARCHAR, MEAS_IMPACT_TYPE VARCHAR,
+  DELIVERY_TYPE VARCHAR, USE_CATEGORY VARCHAR, TECH_GROUP VARCHAR,
+  UNIT_KW FLOAT, UNIT_KWH FLOAT, UNIT_THERM FLOAT, UNIT_COST FLOAT, UNIT_REBATE FLOAT, UNIT_REFRIG_BENS FLOAT,
+  NTGR_KW FLOAT, NTGR_KWH FLOAT, NTGR_THERM FLOAT, NTGR_COST FLOAT, EUL_YRS FLOAT,
+  INSTALL_RATE_KWH FLOAT, REALIZATION_RATE_KWH FLOAT,
+  FUEL_SUB BOOLEAN, N_CLAIMS NUMBER, UNITS FLOAT, PAS ARRAY, TERRITORIES ARRAY, ZONES ARRAY,
+  FIRST_QUARTER VARCHAR, LAST_QUARTER VARCHAR, TEMPLATE_CLAIM_ID VARCHAR, BUILT_AT TIMESTAMP_LTZ
+) COMMENT = 'CEDARS prototype: zTRM, a placeholder for the eTRM measure lookup built from filed claims (median per-unit values). Not eTRM data.';
+
+CREATE OR REPLACE PROCEDURE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_BUILD_ZTRM()
+  RETURNS VARIANT
+  LANGUAGE SQL
+  COMMENT = 'CEDARS prototype: rebuild the zTRM placeholder measure library from the loaded claims'
+  EXECUTE AS CALLER
+AS
+$$
+DECLARE
+  n NUMBER;
+BEGIN
+  BEGIN TRANSACTION;
+  DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_ZTRM;
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_ZTRM
+  WITH c AS (
+    SELECT r.MEASURE_ID, COALESCE(TO_VARCHAR(r.CLIMATE_ZONE), '-') AS CZ, r.CLAIM_ID, r.CLAIM_YEAR_QUARTER AS Q, r.PA, r.IOU_AC_TERRITORY AS T,
+           r.MEASURE_DESCRIPTION, r.NORMALIZING_UNIT, r.MEASURE_SECTOR, r.BUILDING_TYPE, r.TARGET_SECTOR, r.GAS_SECTOR,
+           r.MEASURE_ELECTRIC_END_USE_SHAPE, r.GAS_SAVINGS_PROFILE, r.MEASURE_APPLICATION_TYPE, r.FUEL_ID, r.MEASURE_IMPACT_TYPE,
+           r.DELIVERY_TYPE, r.USE_CATEGORY, r.TECHNOLOGY_GROUP, r.NUMBER_OF_UNITS,
+           r.UNIT_KW_FIRST_BASELINE, r.UNIT_KWH_FIRST_BASELINE, r.UNIT_THERM_FIRST_BASELINE, r.UNIT_GROSS_MEASURE_COST_FIRST_BASELINE,
+           r.UNIT_END_USER_REBATE, r.UNIT_REFRIGERANT_BENEFITS, r.NTGR_KW, r.NTGR_KWH, r.NTGR_THERM, r.NTGR_COST, r.EUL_YEARS,
+           r.INSTALLATION_RATE_KWH, r.REALIZATION_RATE_KWH
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM r
+     WHERE r.MEASURE_ID IS NOT NULL AND r.NUMBER_OF_UNITS > 0
+       AND r.MEASURE_SECTOR IN ('Residential', 'Commercial', 'Industrial', 'Agricultural', 'Public')
+       AND r.MEASURE_ELECTRIC_END_USE_SHAPE IS NOT NULL
+  ),
+  g AS (
+    SELECT MEASURE_ID, IFF(GROUPING(CZ) = 1, 'ALL', CZ) AS CLIMATE_ZONE,
+           MODE(MEASURE_DESCRIPTION) MD, MODE(NORMALIZING_UNIT) NU, MODE(MEASURE_SECTOR) SEC, MODE(BUILDING_TYPE) BT,
+           MODE(TARGET_SECTOR) TS, MODE(GAS_SECTOR) GS, MODE(MEASURE_ELECTRIC_END_USE_SHAPE) SH, MODE(GAS_SAVINGS_PROFILE) GP,
+           MODE(MEASURE_APPLICATION_TYPE) AT, MODE(FUEL_ID) FU, MODE(MEASURE_IMPACT_TYPE) IT, MODE(DELIVERY_TYPE) DT,
+           MODE(USE_CATEGORY) UC, MODE(TECHNOLOGY_GROUP) TG,
+           MEDIAN(UNIT_KW_FIRST_BASELINE) KW, MEDIAN(UNIT_KWH_FIRST_BASELINE) KWH, MEDIAN(UNIT_THERM_FIRST_BASELINE) THM,
+           MEDIAN(UNIT_GROSS_MEASURE_COST_FIRST_BASELINE) COST, MEDIAN(UNIT_END_USER_REBATE) REB, MEDIAN(UNIT_REFRIGERANT_BENEFITS) RB,
+           MEDIAN(NTGR_KW) NKW, MEDIAN(NTGR_KWH) NKWH, MEDIAN(NTGR_THERM) NTH, MEDIAN(NTGR_COST) NC, MEDIAN(EUL_YEARS) EUL,
+           MEDIAN(INSTALLATION_RATE_KWH) IR, MEDIAN(REALIZATION_RATE_KWH) RR,
+           COUNT(*) N, SUM(NUMBER_OF_UNITS) U, ARRAY_SORT(ARRAY_AGG(DISTINCT PA)) PAS, ARRAY_SORT(ARRAY_AGG(DISTINCT T)) TS_ARR,
+           ARRAY_SORT(ARRAY_AGG(DISTINCT CZ)) ZS, MIN(Q) Q0, MAX(Q) Q1
+      FROM c
+     GROUP BY GROUPING SETS ((MEASURE_ID), (MEASURE_ID, CZ))
+  ),
+  -- the template: the newest claim of the measure (and zone) on its usual shape and sector, not a statewide
+  -- <IOU>_SW- copy (those are one IOU's share of a statewide row; EE Ops prices them apart, eeops/recet/statewide.py)
+  t AS (
+    SELECT g.MEASURE_ID, g.CLIMATE_ZONE,
+           MAX_BY(c.CLAIM_ID, IFF(REGEXP_LIKE(c.CLAIM_ID, '^(PGE|SCE|SCG|SDGE)_SW-.+'), '0', '1') || c.Q || c.CLAIM_ID) AS TPL
+      FROM g JOIN c ON c.MEASURE_ID = g.MEASURE_ID AND (g.CLIMATE_ZONE = 'ALL' OR c.CZ = g.CLIMATE_ZONE)
+                   AND c.MEASURE_ELECTRIC_END_USE_SHAPE = g.SH AND c.MEASURE_SECTOR = g.SEC
+     GROUP BY 1, 2
+  )
+  SELECT g.MEASURE_ID, g.CLIMATE_ZONE, g.MD, g.NU, g.SEC, g.BT, g.TS, g.GS, g.SH, g.GP, g.AT, g.FU, g.IT, g.DT, g.UC, g.TG,
+         g.KW, g.KWH, g.THM, g.COST, g.REB, g.RB, g.NKW, g.NKWH, g.NTH, g.NC, g.EUL, g.IR, g.RR,
+         (g.GP ILIKE '%FuelSub%' OR (g.KWH < 0 AND g.THM > 0) OR (g.KWH > 0 AND g.THM < 0)) AS FUEL_SUB,
+         g.N, g.U, g.PAS, g.TS_ARR, g.ZS, g.Q0, g.Q1, t.TPL, CURRENT_TIMESTAMP()
+    FROM g LEFT JOIN t ON t.MEASURE_ID = g.MEASURE_ID AND t.CLIMATE_ZONE = g.CLIMATE_ZONE;
+  n := SQLROWCOUNT;
+  COMMIT;
+  RETURN OBJECT_CONSTRUCT('ok', TRUE, 'rows', n);
+END;
+$$;
+
+-- ---------------------------------------------------------------- ProgramCost on record
+-- A program-year's ProgramCost: the sum of its claims' weighted cost columns (as EE Ops
+-- 05-15 EEOPS_BCA_PROGRAM_COST_V sums them per quarter). INCENTIVES as 03.
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_PROGRAM_COST_V
+  COMMENT = 'CEDARS prototype: ProgramCost (CET fields) per program x year, summed from the loaded claims'' WEIGHTED_* costs'
+AS
+WITH s AS (
+  SELECT PROGRAM_ID, MODE(SEGMENT) AS SEGMENT, MODE(SECTOR) AS MAIN_SECTOR FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CLAIM GROUP BY 1
+)
+SELECT c.PROGRAM_ID, c.YEAR AS PROGRAM_YEAR, ANY_VALUE(c.PA) AS PA, MODE(c.PROGRAM_NAME) AS PROGRAM_NAME,
+       ANY_VALUE(s.SEGMENT) AS SEGMENT, ANY_VALUE(s.MAIN_SECTOR) AS MAIN_SECTOR, COUNT(*) AS CLAIMS,
+       MAX(c.CLAIM_YEAR_QUARTER) AS LAST_QUARTER, COUNT(DISTINCT c.CLAIM_YEAR_QUARTER) AS QUARTERS,
+       SUM(COALESCE(c.WEIGHTED_ADMIN_COSTS_OVERHEAD_AND_GA, 0)) AS ADMIN_COSTS_OVERHEAD_AND_GA,
+       SUM(COALESCE(c.WEIGHTED_ADMIN_COSTS_OTHER, 0)) AS ADMIN_COSTS_OTHER,
+       SUM(COALESCE(c.WEIGHTED_MARKETING_OUTREACH, 0)) AS MARKETING_OUTREACH,
+       SUM(COALESCE(c.WEIGHTED_DIRECT_INSTALL_ACTIVITY, c.WEIGHTED_DIRECT_IMPLEMENTATION_ACTIVITY, 0)) AS DI_ACTIVITY,
+       SUM(COALESCE(c.WEIGHTED_DIRECT_INSTALL_INSTALLATION, c.WEIGHTED_DIRECT_IMPLEMENTATION_INSTALLATION, 0)) AS DI_INSTALLATION,
+       SUM(COALESCE(c.WEIGHTED_DIRECT_INSTALL_HARDWARE_AND_MATERIALS, c.WEIGHTED_DIRECT_IMPLEMENTATION_HARDWARE_AND_MATERIALS, 0)) AS DI_HARDWARE_AND_MATERIALS,
+       SUM(COALESCE(c.WEIGHTED_DIRECT_INSTALL_REBATE_AND_INSPECTION, c.WEIGHTED_DIRECT_IMPLEMENTATION_REBATE_AND_INSPECTION, 0)) AS DI_REBATE_AND_INSPECTION,
+       SUM(COALESCE(c.WEIGHTED_EMV, 0)) AS EMV,
+       SUM(COALESCE(c.WEIGHTED_USER_INPUT_INCENTIVE, 0)) AS USER_INPUT_INCENTIVE,
+       SUM(COALESCE(c.WEIGHTED_COSTS_RECOVERED_FROM_OTHER_SOURCES, 0)) AS COSTS_RECOVERED_FROM_OTHER_SOURCES,
+       SUM(COALESCE(c.END_USER_REBATE, 0) + COALESCE(c.INCENTIVE_TO_OTHERS, 0) + COALESCE(c.DIRECT_INSTALL_LABOR, 0)
+           + COALESCE(c.DIRECT_INSTALL_MATERIALS, 0)) AS INCENTIVES,
+       SUM(COALESCE(c.TOTAL_SYSTEM_BENEFIT, 0)) AS FILED_TSB, SUM(COALESCE(c.TRC_COST, 0)) AS FILED_TRC_COST,
+       SUM(COALESCE(c.PAC_COST, 0)) AS FILED_PAC_COST
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM c
+  LEFT JOIN s ON s.PROGRAM_ID = c.PROGRAM_ID
+ GROUP BY c.PROGRAM_ID, c.YEAR;
+
+-- Each program-cost line as a share of incentives, by PA x segment (programs with incentives).
+CREATE OR REPLACE VIEW CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COST_SHARE_V
+  COMMENT = 'CEDARS prototype: program-cost lines as a share of incentives by PA x segment, from ProgramCost on record'
+AS
+SELECT PA, COALESCE(SEGMENT, 'Unassigned') AS SEGMENT, COUNT(*) AS PROGRAM_YEARS, SUM(INCENTIVES) AS INCENTIVES,
+       DIV0(SUM(ADMIN_COSTS_OVERHEAD_AND_GA), SUM(INCENTIVES)) AS ADMIN_COSTS_OVERHEAD_AND_GA,
+       DIV0(SUM(ADMIN_COSTS_OTHER), SUM(INCENTIVES)) AS ADMIN_COSTS_OTHER,
+       DIV0(SUM(MARKETING_OUTREACH), SUM(INCENTIVES)) AS MARKETING_OUTREACH,
+       DIV0(SUM(DI_ACTIVITY), SUM(INCENTIVES)) AS DI_ACTIVITY,
+       DIV0(SUM(DI_INSTALLATION), SUM(INCENTIVES)) AS DI_INSTALLATION,
+       DIV0(SUM(DI_HARDWARE_AND_MATERIALS), SUM(INCENTIVES)) AS DI_HARDWARE_AND_MATERIALS,
+       DIV0(SUM(DI_REBATE_AND_INSPECTION), SUM(INCENTIVES)) AS DI_REBATE_AND_INSPECTION,
+       DIV0(SUM(EMV), SUM(INCENTIVES)) AS EMV
+  FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_PROGRAM_COST_V
+ WHERE INCENTIVES > 0
+ GROUP BY 1, 2;
+
+-- ---------------------------------------------------------------- avoided-cost combos
+-- A combo is a load shape priced at one territory and zone: for the ACC's first year, the
+-- sum over 8,760 hours of the ReCET impact profile's share x each TRC avoided-cost component
+-- ($/MWh -> $ per annual kWh saved). It explains where value comes from; the sandbox's
+-- numbers are ReCET's own. Routing is a simplified copy of ReCET real_avoided_cost_v2:
+-- SoCalGas = PG&E in zones 1-5, 11, 12, else SCE; SCE CZ5 <- CZ9, SDG&E CZ6/8 <- CZ7;
+-- a zone the utility's ACC does not cover uses the mean of its zones (ROUTE 'blended').
+-- Profiles: ReCET's match (end use x territory x target sector, else sector-loose), then the
+-- profile's own zone, else its System zone.
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO (
+  ACC_VERSION VARCHAR, COMBO_ID VARCHAR, IOU_AC_TERRITORY VARCHAR, CLIMATE_ZONE VARCHAR, TARGET_SECTOR VARCHAR, SHAPE VARCHAR,
+  PROFILE_ID NUMBER, PROFILE_MATCH VARCHAR, PROFILE_ZONE VARCHAR, ACC_IOU VARCHAR, ACC_ZONE VARCHAR, ROUTE VARCHAR, ACC_YEAR NUMBER,
+  ENERGY FLOAT, LOSSES FLOAT, ANCILLARY FLOAT, GEN_CAPACITY FLOAT, TRANSMISSION FLOAT, DISTRIBUTION FLOAT,
+  GHG_CAP FLOAT, GHG_ADDER FLOAT, GHG_REBALANCING FLOAT, METHANE FLOAT, AIR_QUALITY FLOAT, TOTAL FLOAT,
+  KWH_SHARE_4_9PM FLOAT, VALUE_SHARE_4_9PM FLOAT, PEAK_HOUR NUMBER,
+  SOURCE VARCHAR COMMENT 'library (built for the loaded claims) | run (generated the first time a sandbox run needed it)',
+  BUILT_AT TIMESTAMP_LTZ
+) COMMENT = 'CEDARS prototype: avoided-cost load-shape combos (first-year $ per annual kWh by ACC component)';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO_KEY (
+  IOU_AC_TERRITORY VARCHAR, CLIMATE_ZONE VARCHAR, TARGET_SECTOR VARCHAR, SHAPE VARCHAR, REQUESTED_AT TIMESTAMP_LTZ
+) COMMENT = 'CEDARS prototype: work table of combos CEDARS_PROTO_CET_BUILD_COMBOS is asked to build';
+
+CREATE OR REPLACE PROCEDURE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_BUILD_COMBOS(P_ACC VARCHAR, P_KEYS ARRAY)
+  RETURNS VARIANT
+  LANGUAGE SQL
+  COMMENT = 'CEDARS prototype: add missing avoided-cost combos for an ACC (2024 | 2026); P_KEYS [{t, cz, ts, shape}] or NULL = the loaded claims'
+  EXECUTE AS CALLER
+AS
+$$
+DECLARE
+  acc_table VARCHAR;
+  ghg_cap VARCHAR;
+  ghg_reb VARCHAR;
+  src VARCHAR;
+  stmt VARCHAR;
+  n NUMBER;
+  total NUMBER;
+BEGIN
+  IF (:P_ACC = '2026') THEN
+    acc_table := 'CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_RECET_ACC_2026_ELECTRIC_HOURLY';
+    ghg_cap := 'a."ghg_cap_and_invest"';
+    ghg_reb := '0';
+  ELSEIF (:P_ACC = '2024') THEN
+    acc_table := 'CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_RECET_ACC_2024_ELECTRIC_HOURLY';
+    ghg_cap := 'a."ghg_cap_and_trade"';
+    ghg_reb := 'a."ghg_portfolio_rebalancing"';
+  ELSE
+    RETURN OBJECT_CONSTRUCT('ok', FALSE, 'error', 'ACC is 2024 or 2026');
+  END IF;
+
+  DELETE FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO_KEY;
+  IF (:P_KEYS IS NULL) THEN
+    src := 'library';
+    INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO_KEY
+    SELECT DISTINCT IOU_AC_TERRITORY, TO_VARCHAR(CLIMATE_ZONE), TARGET_SECTOR, MEASURE_ELECTRIC_END_USE_SHAPE, CURRENT_TIMESTAMP()
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM
+     WHERE MEASURE_ELECTRIC_END_USE_SHAPE IS NOT NULL AND IOU_AC_TERRITORY IS NOT NULL AND CLIMATE_ZONE IS NOT NULL;
+  ELSE
+    src := 'run';
+    INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO_KEY
+    SELECT DISTINCT f.value:t::VARCHAR, f.value:cz::VARCHAR, f.value:ts::VARCHAR, f.value:shape::VARCHAR, CURRENT_TIMESTAMP()
+      FROM TABLE(FLATTEN(INPUT => :P_KEYS)) f
+     WHERE f.value:t IS NOT NULL AND f.value:cz IS NOT NULL AND f.value:shape IS NOT NULL;
+  END IF;
+
+  -- Identifiers and column names come from the constants above only; P_ACC is a bind.
+  stmt := '
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO
+  WITH k AS (
+    SELECT DISTINCT k.IOU_AC_TERRITORY T, k.CLIMATE_ZONE CZ, COALESCE(k.TARGET_SECTOR, ''-'') TS, k.SHAPE
+      FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO_KEY k
+     WHERE NOT EXISTS (SELECT 1 FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO c
+                        WHERE c.ACC_VERSION = ? AND c.IOU_AC_TERRITORY = k.IOU_AC_TERRITORY AND c.CLIMATE_ZONE = k.CLIMATE_ZONE
+                          AND c.TARGET_SECTOR = COALESCE(k.TARGET_SECTOR, ''-'') AND c.SHAPE = k.SHAPE)
+  ),
+  hp AS (SELECT DISTINCT "impact_profile_id" PID FROM CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_RECET_PROFILE_ZONE),
+  cat AS (SELECT p."id" PID, p."end_use_name" EU, p."iou_ac_territory" IOU, UPPER(p."target_sector") TSU
+            FROM CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_RECET_IMPACT_PROFILES_CATALOG p JOIN hp ON hp.PID = p."id"),
+  m AS (
+    SELECT k.*, COALESCE(ex.PID, lo.PID) PID, IFF(ex.PID IS NOT NULL, ''exact'', IFF(lo.PID IS NOT NULL, ''sector-loose'', ''none'')) PMATCH
+      FROM k
+      LEFT JOIN (SELECT EU, IOU, TSU, MIN(PID) PID FROM cat GROUP BY 1, 2, 3) ex ON ex.EU = k.SHAPE AND ex.IOU = k.T AND ex.TSU = UPPER(k.TS)
+      LEFT JOIN (SELECT EU, IOU, MIN(PID) PID FROM cat GROUP BY 1, 2) lo ON lo.EU = k.SHAPE AND lo.IOU = k.T
+  ),
+  z AS (
+    SELECT m.*, IFF(pz."impact_profile_id" IS NOT NULL, m.CZ, ''System'') PZONE,
+           CASE m.T WHEN ''PGE'' THEN ''PG&E'' WHEN ''SDGE'' THEN ''SDG&E'' WHEN ''SCE'' THEN ''SCE''
+                    WHEN ''SCG'' THEN IFF(m.CZ IN (''1'', ''2'', ''3A'', ''3B'', ''4'', ''5'', ''11'', ''12''), ''PG&E'', ''SCE'') END AIOU
+      FROM m LEFT JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_RECET_PROFILE_ZONE pz ON pz."impact_profile_id" = m.PID AND pz."climate_zone" = m.CZ
+  ),
+  az AS (SELECT DISTINCT "iou" IOU, "climate_zone" ZONE FROM ' || :acc_table || ' WHERE "hour_of_year" = 1),
+  y AS (SELECT MIN("year") Y FROM ' || :acc_table || ' WHERE "year" >= 2026),
+  r AS (
+    SELECT z.*,
+           CASE WHEN EXISTS (SELECT 1 FROM az WHERE az.IOU = z.AIOU AND az.ZONE = ''CZ'' || z.CZ) THEN ''CZ'' || z.CZ
+                WHEN z.AIOU = ''SCE'' AND z.CZ = ''5'' THEN ''CZ9''
+                WHEN z.AIOU = ''SDG&E'' AND z.CZ IN (''6'', ''8'') THEN ''CZ7'' END AZONE
+      FROM z
+  ),
+  s AS (
+    SELECT r.T, r.CZ, r.TS, r.SHAPE, p."hour_of_year" H, p."impact" W
+      FROM r JOIN CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_RECET_PROFILE_SHAPE p ON p."impact_profile_id" = r.PID AND p."climate_zone" = r.PZONE
+  ),
+  a AS (
+    SELECT a."iou" IOU, a."climate_zone" ZONE, a."hour_of_year" H, a."hour" HR,
+           a."energy" EN, a."losses" LO, a."avoided_as_procurement" AN, a."generation_capacity" GC, a."transmission" TR,
+           a."distribution" DI, ' || :ghg_cap || ' GCAP, a."ghg_adder" GA, ' || :ghg_reb || ' GR, a."methane_leakage" ME,
+           a."air_quality_adder" AQ, a."total_avoided_cost" TOT
+      FROM ' || :acc_table || ' a, y WHERE a."cost_test" = ''TRC'' AND a."year" = y.Y
+  ),
+  ab AS (
+    SELECT IOU, ''*'' ZONE, H, ANY_VALUE(HR) HR, AVG(EN) EN, AVG(LO) LO, AVG(AN) AN, AVG(GC) GC, AVG(TR) TR, AVG(DI) DI, AVG(GCAP) GCAP,
+           AVG(GA) GA, AVG(GR) GR, AVG(ME) ME, AVG(AQ) AQ, AVG(TOT) TOT FROM a GROUP BY IOU, H
+  ),
+  v AS (
+    SELECT r.T, r.CZ, r.TS, r.SHAPE, SUM(s.W) WSUM,
+           SUM(s.W * x.EN) EN, SUM(s.W * x.LO) LO, SUM(s.W * x.AN) AN, SUM(s.W * x.GC) GC, SUM(s.W * x.TR) TR, SUM(s.W * x.DI) DI,
+           SUM(s.W * x.GCAP) GCAP, SUM(s.W * x.GA) GA, SUM(s.W * x.GR) GR, SUM(s.W * x.ME) ME, SUM(s.W * x.AQ) AQ, SUM(s.W * x.TOT) TOT,
+           SUM(IFF(x.HR BETWEEN 16 AND 20, s.W, 0)) W49, SUM(IFF(x.HR BETWEEN 16 AND 20, s.W * x.TOT, 0)) V49,
+           MAX_BY(x.HR, s.W * x.TOT) PK
+      FROM r JOIN s ON s.T = r.T AND s.CZ = r.CZ AND s.TS = r.TS AND s.SHAPE = r.SHAPE
+      JOIN (SELECT * FROM a UNION ALL SELECT * FROM ab) x ON x.IOU = r.AIOU AND x.ZONE = COALESCE(r.AZONE, ''*'') AND x.H = s.H
+     GROUP BY 1, 2, 3, 4
+  )
+  SELECT ?, r.T || ''|'' || r.CZ || ''|'' || r.TS || ''|'' || r.SHAPE, r.T, r.CZ, r.TS, r.SHAPE, r.PID, r.PMATCH, r.PZONE, r.AIOU,
+         COALESCE(r.AZONE, ''mean of zones''), CASE WHEN r.AZONE IS NULL THEN ''blended'' WHEN r.AZONE = ''CZ'' || r.CZ THEN ''native'' ELSE ''stand-in'' END,
+         (SELECT Y FROM y),
+         v.EN / 1000, v.LO / 1000, v.AN / 1000, v.GC / 1000, v.TR / 1000, v.DI / 1000, v.GCAP / 1000, v.GA / 1000, v.GR / 1000,
+         v.ME / 1000, v.AQ / 1000, v.TOT / 1000, DIV0(v.W49, v.WSUM), DIV0(v.V49, v.TOT), v.PK, ?, CURRENT_TIMESTAMP()
+    FROM r LEFT JOIN v ON v.T = r.T AND v.CZ = r.CZ AND v.TS = r.TS AND v.SHAPE = r.SHAPE';
+  EXECUTE IMMEDIATE :stmt USING (P_ACC, P_ACC, src);
+  n := SQLROWCOUNT;
+  SELECT COUNT(*) INTO :total FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_COMBO WHERE ACC_VERSION = :P_ACC;
+  RETURN OBJECT_CONSTRUCT('ok', TRUE, 'acc', :P_ACC, 'source', :src, 'added', :n, 'total', :total);
+END;
+$$;
+
+-- ---------------------------------------------------------------- run parameters
+-- ReCET's RunParameters (recet/data/run_parameters.csv in recet-0.1.95.zip: CET's dbo.E3Settings
+-- export), copied so the data model can show it: per PA and CET avoided-cost version, the discount
+-- rates, base year and gas emission factors. ACC = the ACC year that CET version holds
+-- (recet.versions.CET_VERSION_TO_ACC). Reference data, re-created on every run of this file.
+CREATE OR REPLACE TABLE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_RUN_PARAMETERS (
+  PA VARCHAR, CET_VERSION NUMBER, ACC_VERSION NUMBER, AVOIDED_COST_VERSION VARCHAR,
+  DISCOUNT_RATE_ANNUAL FLOAT, DISCOUNT_RATE_QTR FLOAT, BASE_YEAR NUMBER, CO2_GAS FLOAT, NOX_GAS FLOAT,
+  DISCOUNT_RATE_ANNUAL_SCT FLOAT, DISCOUNT_RATE_QTR_SCT FLOAT
+) COMMENT = 'CEDARS prototype: ReCET run parameters (CET E3Settings) per PA x CET version: discount rates, base year, gas emission factors';
+INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_RUN_PARAMETERS VALUES
+  ('PGE', 2013, NULL, '7/2/2011', 0.076600, 0.019150, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2013, NULL, '8/4/2011', 0.076500, 0.019125, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2013, NULL, '8/4/2011', 0.073800, 0.018450, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2013, NULL, '7/2/2011', 0.073600, 0.018400, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BayREN', 2013, NULL, '7/2/2011', 0.076600, 0.019150, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2013, NULL, '7/2/2011', 0.076600, 0.019150, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SoCalREN', 2013, NULL, '8/4/2011', 0.076500, 0.019125, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2013, NULL, '7/2/2011', 0.076600, 0.019150, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2013, NULL, '8/4/2011', 0.076500, 0.019125, 2013, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2017, NULL, '7/2/2011', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2017, NULL, '8/4/2011', 0.076500, 0.019125, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2017, NULL, '8/4/2011', 0.073800, 0.018450, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2017, NULL, '7/2/2011', 0.073600, 0.018400, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BayREN', 2017, NULL, '7/2/2011', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2017, NULL, '7/2/2011', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SoCalREN', 2017, NULL, '8/4/2011', 0.076500, 0.019125, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2017, NULL, '7/2/2011', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2017, NULL, '8/4/2011', 0.076500, 0.019125, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2018, 2017, '9/1/2017', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2018, 2017, '9/1/2017', 0.076500, 0.019125, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2018, 2017, '9/1/2017', 0.073800, 0.018450, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2018, 2017, '9/1/2017', 0.073600, 0.018400, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BayREN', 2018, 2017, '9/1/2017', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2018, 2017, '9/1/2017', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SoCalREN', 2018, 2017, '9/1/2017', 0.076500, 0.019125, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2018, 2017, '9/1/2017', 0.076600, 0.019150, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2018, 2017, '9/1/2017', 0.076500, 0.019125, 2017, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2019, 2018, '6/28/2018', 0.076600, 0.019150, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2019, 2018, '6/28/2018', 0.076500, 0.019125, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2019, 2018, '6/28/2018', 0.073800, 0.018450, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2019, 2018, '6/28/2018', 0.073600, 0.018400, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BayREN', 2019, 2018, '6/28/2018', 0.076600, 0.019150, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2019, 2018, '6/28/2018', 0.076600, 0.019150, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SoCalREN', 2019, 2018, '6/28/2018', 0.076500, 0.019125, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2019, 2018, '6/28/2018', 0.076600, 0.019150, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2019, 2018, '6/28/2018', 0.076500, 0.019125, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('LCE', 2019, 2018, '6/28/2018', 0.076600, 0.019150, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('TCR', 2019, 2018, '6/28/2018', 0.076600, 0.019150, 2018, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2020, 2019, '9/15/2019', 0.076500, 0.019125, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2020, 2019, '9/15/2019', 0.073800, 0.018450, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2020, 2019, '9/15/2019', 0.073600, 0.018400, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BayREN', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SoCalREN', 2020, 2019, '9/15/2019', 0.076500, 0.019125, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2020, 2019, '9/15/2019', 0.076500, 0.019125, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('LCE', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('TCR', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('RCEA', 2020, 2019, '9/15/2019', 0.076600, 0.019150, 2019, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2021, 2020, '06/24/2020', 0.076600, 0.019150, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2021, 2020, '06/24/2020', 0.076500, 0.019125, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2021, 2020, '06/24/2020', 0.073800, 0.018450, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2021, 2020, '06/24/2020', 0.073600, 0.018400, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2021, 2020, '06/24/2020', 0.076600, 0.019150, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2021, 2020, '06/24/2020', 0.076600, 0.019150, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2021, 2020, '06/24/2020', 0.076500, 0.019125, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('LCE', 2021, 2020, '06/24/2020', 0.076600, 0.019150, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('TCR', 2021, 2020, '06/24/2020', 0.076600, 0.019150, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('RCEA', 2021, 2020, '06/24/2020', 0.076600, 0.019150, 2020, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2022, 2021, '08/28/2021', 0.076500, 0.019125, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2022, 2021, '08/28/2021', 0.073800, 0.018450, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2022, 2021, '08/28/2021', 0.073600, 0.018400, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('MCE', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('BAY', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SCR', 2022, 2021, '08/28/2021', 0.076500, 0.019125, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('LCE', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('TCR', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('RCEA', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SJCE', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('SJCE', 2022, 2021, '08/28/2021', 0.076600, 0.019150, 2021, 0.00585, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2024, 2022, '09/26/2022', 0.076600, 0.019150, 2022, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2024, 2022, '09/26/2022', 0.076500, 0.019125, 2022, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2024, 2022, '09/26/2022', 0.073800, 0.018450, 2022, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2024, 2022, '09/26/2022', 0.073600, 0.018400, 2022, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2026, 2024, '12/12/2024', 0.076600, 0.019150, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2026, 2024, '12/12/2024', 0.076500, 0.019125, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2026, 2024, '12/12/2024', 0.073800, 0.018450, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2026, 2024, '12/12/2024', 0.073600, 0.018400, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('PAC', 2026, 2024, '12/12/2024', 0.076600, 0.019150, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('PGE', 2027, 2026, '5/25/2026', 0.076600, 0.019150, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SCE', 2027, 2026, '5/25/2026', 0.076500, 0.019125, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SCG', 2027, 2026, '5/25/2026', 0.073800, 0.018450, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('SDGE', 2027, 2026, '5/25/2026', 0.073600, 0.018400, 2024, 0.00531, 0.0092, 0.0503, 0.012575),
+  ('PAC', 2027, 2026, '5/25/2026', 0.076600, 0.019150, 2024, 0.00531, 0.0092, 0.0503, 0.012575);
+
+-- ---------------------------------------------------------------- sandbox runs and examples
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_RUN (
+  RUN_ID       VARCHAR COMMENT 'the ReCET job id (EEOPS_BCA_JOB.JOB_ID)',
+  MODE         VARCHAR COMMENT 'existing | new | shell',
+  PROGRAM_ID   VARCHAR, PROGRAM_NAME VARCHAR, PA VARCHAR, SEGMENT VARCHAR, ACC_VERSION VARCHAR,
+  NEW_CLAIMS   NUMBER COMMENT 'sandbox claims in the run',
+  PRIOR_CLAIMS NUMBER COMMENT 'the program''s filed claims priced with them (what-if mode)',
+  PRIOR_SCOPE  VARCHAR COMMENT 'which filed claims were added, e.g. PY2025 (all quarters)',
+  PROGRAM_COST VARIANT COMMENT '[{field, amount, source, why}] as used',
+  REVIEW       VARIANT COMMENT 'source counts and notes from the review step',
+  QUERY_REF    VARIANT COMMENT 'the detached CALL''s query reference (SAR SDK QueryReference)',
+  CREATED_BY   VARCHAR, CREATED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()
+) COMMENT = 'CEDARS prototype: CET sandbox runs (never filed); results live in EEOPS_BCA_* under the job id';
+
+CREATE TABLE IF NOT EXISTS CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_EXAMPLE (
+  CLAIM_ID VARCHAR, JOB_ID VARCHAR COMMENT 'ReCET hourly job with the trace setting on this claim',
+  LABEL VARCHAR, KIND VARCHAR COMMENT 'seeded | on_demand', ORDINAL NUMBER, CREATED_BY VARCHAR,
+  CREATED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()
+) COMMENT = 'CEDARS prototype: traced claims the Under the hood pipeline can follow (EEOPS_BCA_TRACE*)';
+
+-- Queue a ReCET hourly job that traces one loaded claim (EE Ops eeops/recet/claims.verify's
+-- shape: the claim is its own ProgramCost pool, PrgID '<program>~<claim>', so its filed costs
+-- are kept; CET's 5 % market effects; the filing's ACC, as ReCET hourly has it). The caller
+-- starts it: CALL EEOPS_BCA_RUN_JOB(job_id) (the app submits that CALL detached).
+CREATE OR REPLACE PROCEDURE CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_QUEUE_TRACE(
+  P_CLAIM_ID VARCHAR, P_LABEL VARCHAR, P_KIND VARCHAR, P_ORDINAL NUMBER)
+  RETURNS VARIANT
+  LANGUAGE SQL
+  COMMENT = 'CEDARS prototype: queue a traced ReCET hourly job for one loaded claim (EEOPS_BCA_JOB PURPOSE cedars_trace)'
+  EXECUTE AS CALLER
+AS
+$$
+DECLARE
+  n NUMBER;
+  q VARCHAR;
+  filed_acc VARCHAR;
+  acc VARCHAR;
+  job VARCHAR;
+  seq NUMBER;
+BEGIN
+  SELECT COUNT(*), MAX(CLAIM_YEAR_QUARTER) INTO :n, :q FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_RAW_CLAIM WHERE CLAIM_ID = :P_CLAIM_ID;
+  IF (n <> 1) THEN
+    RETURN OBJECT_CONSTRUCT('ok', FALSE, 'error', 'Not one loaded claim with that ID.');
+  END IF;
+  SELECT MAX(ACC_VERSION) INTO :filed_acc FROM CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_REF_BCA_CET_RELEASE
+   WHERE FILING_KIND = 'claims' AND FROM_PERIOD = :q;
+  -- ReCET hourly's built-in ACCs are 2021 / 2022 / 2024 / 2026 (eeops/recet/catalog.hourly_acc)
+  acc := CASE WHEN filed_acc IN ('2021', '2022', '2024', '2026') THEN filed_acc WHEN filed_acc IS NULL THEN '2024'
+              WHEN filed_acc < '2021' THEN '2021' WHEN filed_acc < '2022' THEN '2022' WHEN filed_acc < '2024' THEN '2024' ELSE '2026' END;
+  SELECT CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_BCA_JOB_SEQ.NEXTVAL INTO :seq;
+  job := 'cedars-' || TO_CHAR(CURRENT_DATE(), 'YYYYMMDD') || '-' || LPAD(TO_VARCHAR(seq), 4, '0');
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_BCA_JOB
+    (JOB_ID, NAME, MODE, SOURCE_KIND, SOURCE_REF, PURPOSE, CALCULATION, ENGINE_RELEASE, ACC_VERSION, SETTINGS, MEASURES, STATUS, QUEUED_AT, CREATED_BY)
+  SELECT :job, 'CEDARS: trace ' || :P_CLAIM_ID || ' on ReCET hourly (ACC ' || :acc || ')', 'full', 'claims', :P_CLAIM_ID, 'cedars_trace', 'recet',
+         (SELECT MAX(RELEASE) FROM CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_BCA_ENGINE WHERE STATUS = 'active'), :acc,
+         OBJECT_CONSTRUCT('market_effects', 0.05, 'added_load', 'pac_cost', 'components', TRUE, 'trace', :P_CLAIM_ID), 1,
+         'QUEUED', CURRENT_TIMESTAMP(), CURRENT_USER();
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.EEOPS_BCA_JOB_INPUT (JOB_ID, KIND, ROW_NO, ROW_DATA)
+  SELECT :job, 'measure', 1, OBJECT_INSERT(MEASURE_ROW, 'PrgID', PROGRAM_ID || '~' || CLAIM_ID, TRUE)
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_CLAIM_INPUT_V WHERE CLAIM_ID = :P_CLAIM_ID
+  UNION ALL
+  -- ProgramCost PA: CEDARS passes a non-IOU program's costs to CET as SCE's (ReCET docs/CALCULATIONS.md "PAs in a replica
+  -- run"); ReCET hourly has run parameters (discount rates) only for the IOUs on the 2024 / 2026 ACCs.
+  SELECT :job, 'programcost', 1,
+         OBJECT_INSERT(OBJECT_INSERT(PROGRAMCOST_ROW, 'PrgID', PROGRAM_ID || '~' || CLAIM_ID, TRUE),
+                       'PA', IFF(PA IN ('PGE', 'SCE', 'SCG', 'SDGE'), PA, 'SCE'), TRUE)
+    FROM CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_CLAIM_INPUT_V WHERE CLAIM_ID = :P_CLAIM_ID;
+  INSERT INTO CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_EXAMPLE (CLAIM_ID, JOB_ID, LABEL, KIND, ORDINAL, CREATED_BY)
+  SELECT :P_CLAIM_ID, :job, :P_LABEL, :P_KIND, :P_ORDINAL, CURRENT_USER();
+  RETURN OBJECT_CONSTRUCT('ok', TRUE, 'job_id', job, 'acc', acc);
+END;
+$$;
+
+-- ---------------------------------------------------------------- first build
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_BUILD_ZTRM();
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_BUILD_COMBOS('2026', NULL);
+CALL CPUC_ED_DB.ENERGY_EFFICIENCY.CEDARS_PROTO_CET_BUILD_COMBOS('2024', NULL);

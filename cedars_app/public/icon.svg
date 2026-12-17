@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="CEDARS Rebuilt">
+  <rect width="64" height="64" rx="14" fill="#0b2e5f"/>
+  <rect x="0" y="50" width="64" height="5" fill="#fdb81e"/>
+  <g fill="#ffffff">
+    <rect x="13" y="32" width="7" height="14" rx="1.5"/>
+    <rect x="24" y="24" width="7" height="22" rx="1.5"/>
+    <rect x="35" y="28" width="7" height="18" rx="1.5"/>
+  </g>
+  <path d="M46 46 L52 31 L58 46 Z M47.5 40 L52 28 L56.5 40 Z" fill="#fdb81e"/>
+  <rect x="51" y="45" width="2" height="5" fill="#fdb81e"/>
+  <path d="M12 22 L24 15 L35 19 L47 11" fill="none" stroke="#63c3ee" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="47" cy="11" r="2.6" fill="#63c3ee"/>
+</svg>

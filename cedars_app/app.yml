@@ -1,0 +1,50 @@
+version: 2
+runtime: node
+
+name: CEDARS_APP
+schema: PUBLIC
+database: USER$
+query_warehouse: CPUC_ED_TITLE20_S_WH
+
+# To change this after the first deploy, drop the app and deploy it again.
+compute_resource: SERVERLESS
+
+# Display metadata.
+label: 'CEDARS Rebuilt'
+description: 'Proof of concept of the California Energy Data and Reporting System on real CEDARS claims (PY2024–2026) and budget filings'
+icon: public/icon.svg
+
+# Serverless only: the path Snowflake checks to decide whether a new version is
+# ready. Each check gives up after about 100 ms, so it points at
+# app/status/route.ts, which answers without doing any work. Without it, Snowflake
+# checks `/`, which fails once the home page waits on a query. Other compute
+# ignores it.
+health_check: /status
+
+build:
+  commands:
+    - ['npm', 'run', 'build']
+    # For standalone mode
+    - ['cp', '-r', '.next/static', '.next/standalone/.next']
+    - ['cp', '-r', 'public', '.next/standalone']
+    # Standalone includes its own node_modules. Drop the root copy, the links into it
+    # under .next/node_modules, and the build cache in .next/cache.
+    - ['rm', '-rf', 'node_modules', '.next/node_modules', '.next/cache']
+
+run:
+  command: ['node', '.next/standalone/server.js']
+
+# Secrets read via snowflake.secrets (lib/snowflake.ts) must be declared here so
+# the SPCS runtime mounts them under /secrets/<name>/. Map a logical `name` to an
+# existing Snowflake SECRET object. `secrets:` (and `environment_variables:`) are
+# TOP-LEVEL keys — siblings of install/run at column 0. Do NOT nest them under `run:`.
+# Uncomment when the app uses secrets. See README → Secrets.
+# secrets:
+#   - name: SOME_API_KEY
+#     secret: DB.SCHEMA.API_KEY
+#   - name: SOME_USER_PASS
+#     secret: DB.SCHEMA.API_KEY_2
+#
+# environment_variables:
+#   - name: LOG_LEVEL
+#     value: "INFO"
